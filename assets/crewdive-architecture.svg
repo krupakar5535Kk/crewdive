@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 260" width="1120" height="260" role="img" aria-label="CrewDive architecture diagram">
+  <defs>
+    <linearGradient id="arch-gold" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#D4AF37"/>
+      <stop offset="100%" stop-color="#F2D16B"/>
+    </linearGradient>
+    <marker id="arrow-gold" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+      <path d="M0,1 L9,5 L0,9 z" fill="#D4AF37"/>
+    </marker>
+    <marker id="arrow-crimson" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+      <path d="M0,1 L9,5 L0,9 z" fill="#DC2626"/>
+    </marker>
+  </defs>
+  <rect width="1120" height="260" rx="18" fill="#0A0A0C" stroke="#27272A" stroke-width="1.5"/>
+  <text x="40" y="42" font-family="SF Pro Display, -apple-system, Arial, sans-serif" font-size="16" font-weight="700" fill="#D4AF37" letter-spacing="1.2">ARCHITECTURE</text>
+
+  <!-- Node 1 -->
+  <rect x="40" y="78" width="210" height="120" rx="14" fill="#18181D" stroke="#D4AF37" stroke-width="1.5"/>
+  <text x="145" y="114" text-anchor="middle" font-family="SF Pro Display, -apple-system, Arial, sans-serif" font-size="17" font-weight="700" fill="#F9FAFB">Voice / Live Mode</text>
+  <text x="145" y="140" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="12" fill="#D1D5DB">Mic PCM + ScreenCaptureKit</text>
+  <text x="145" y="164" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="11.5" fill="#9CA3AF">gemini-live-1 / duplex-1</text>
+
+  <!-- Split arrows -->
+  <line x1="250" y1="118" x2="318" y2="110" stroke="#D4AF37" stroke-width="2.2" marker-end="url(#arrow-gold)"/>
+  <line x1="250" y1="158" x2="318" y2="168" stroke="#DC2626" stroke-width="2.2" marker-end="url(#arrow-crimson)"/>
+
+  <!-- Node 2a: Fast router -->
+  <rect x="326" y="64" width="250" height="72" rx="12" fill="#18181D" stroke="#D4AF37" stroke-width="1.5"/>
+  <text x="451" y="94" text-anchor="middle" font-family="SF Pro Display, -apple-system, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#F2D16B">Fast Compound Router</text>
+  <text x="451" y="116" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="11.5" fill="#9CA3AF">instant.py · open_links.py (41–935 ms)</text>
+
+  <!-- Node 2b: Cloud Live / Planner -->
+  <rect x="326" y="148" width="250" height="72" rx="12" fill="#18181D" stroke="#B91C1C" stroke-width="1.5"/>
+  <text x="451" y="178" text-anchor="middle" font-family="SF Pro Display, -apple-system, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#FCA5A5">Gemini Live &amp; Planner</text>
+  <text x="451" y="200" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="11.5" fill="#9CA3AF">Visual actions · AX tree · tool calls</text>
+
+  <!-- Arrows to SafetyGate & Execution -->
+  <line x1="576" y1="100" x2="640" y2="128" stroke="#D4AF37" stroke-width="2.2" marker-end="url(#arrow-gold)"/>
+  <line x1="576" y1="184" x2="640" y2="148" stroke="#DC2626" stroke-width="2.2" marker-end="url(#arrow-crimson)"/>
+
+  <!-- Node 3 -->
+  <rect x="648" y="78" width="210" height="120" rx="14" fill="#18181D" stroke="#D4AF37" stroke-width="1.5"/>
+  <text x="753" y="112" text-anchor="middle" font-family="SF Pro Display, -apple-system, Arial, sans-serif" font-size="16" font-weight="700" fill="#F9FAFB">SafetyGate + Mode</text>
+  <text x="753" y="138" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="12" fill="#D1D5DB">Dry-run · Background · Drive</text>
+  <text x="753" y="162" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="11.5" fill="#9CA3AF">Confirmations · Masking</text>
+
+  <line x1="858" y1="138" x2="914" y2="138" stroke="#D4AF37" stroke-width="2.2" marker-end="url(#arrow-gold)"/>
+
+  <!-- Node 4 -->
+  <rect x="922" y="78" width="160" height="120" rx="14" fill="#18181D" stroke="#52525B" stroke-width="1.5"/>
+  <text x="1002" y="114" text-anchor="middle" font-family="SF Pro Display, -apple-system, Arial, sans-serif" font-size="16.5" font-weight="700" fill="#F9FAFB">macOS</text>
+  <text x="1002" y="138" text-anchor="middle" font-family="SF Pro Text, -apple-system, Arial, sans-serif" font-size="13.5" fill="#D1D5DB">Chrome · YouTube</text>
+  <text x="1002" y="160" text-anchor="middle" font-family="SF Pro Text, -apple-system, Arial, sans-serif" font-size="13.5" fill="#D1D5DB">ChatGPT · Apps</text>
+
+  <text x="40" y="236" font-family="SF Pro Text, -apple-system, Arial, sans-serif" font-size="12" fill="#71717A">Note: Built on upstream walidboulanouar/freefall (MIT) with deterministic browser routing and Intel macOS support.</text>
+</svg>

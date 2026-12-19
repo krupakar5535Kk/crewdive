@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 380" width="1200" height="380" role="img" aria-label="CrewDive hero banner">
+  <defs>
+    <linearGradient id="bg-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0A0A0C"/>
+      <stop offset="60%" stop-color="#121216"/>
+      <stop offset="100%" stop-color="#18181D"/>
+    </linearGradient>
+    <linearGradient id="gold-grad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#F2D16B"/>
+      <stop offset="55%" stop-color="#D4AF37"/>
+      <stop offset="100%" stop-color="#A67F1D"/>
+    </linearGradient>
+    <linearGradient id="crimson-glow" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#B91C1C" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#0A0A0C" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="gold-glow" cx="18%" cy="50%" r="42%">
+      <stop offset="0%" stop-color="#D4AF37" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#0A0A0C" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="1200" height="380" rx="20" fill="url(#bg-grad)"/>
+  <rect x="1.5" y="1.5" width="1197" height="377" rx="19" fill="none" stroke="#2A2A32" stroke-width="2"/>
+  <rect width="1200" height="380" rx="20" fill="url(#gold-glow)"/>
+  <ellipse cx="1050" cy="70" rx="340" ry="220" fill="url(#crimson-glow)"/>
+  <!-- Subtle grid accent -->
+  <g stroke="#24242C" stroke-width="1" opacity="0.5">
+    <line x1="0" y1="95" x2="1200" y2="95"/>
+    <line x1="0" y1="190" x2="1200" y2="190"/>
+    <line x1="0" y1="285" x2="1200" y2="285"/>
+  </g>
+  <!-- Emblem -->
+  <g transform="translate(88, 114)">
+    <rect width="148" height="148" rx="32" fill="#18181D" stroke="url(#gold-grad)" stroke-width="3"/>
+    <path d="M32 48 L74 30 L116 48 L74 114 Z" fill="none" stroke="url(#gold-grad)" stroke-width="8" stroke-linejoin="round"/>
+    <path d="M51 58 L74 91 L97 58" fill="none" stroke="#B91C1C" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="74" cy="46" r="7" fill="url(#gold-grad)"/>
+  </g>
+  <!-- Title -->
+  <text x="278" y="168" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="82" font-weight="800" letter-spacing="-1.5" fill="url(#gold-grad)">CrewDive</text>
+  <text x="282" y="218" font-family="SF Pro Text, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="25" font-weight="500" fill="#E5E7EB">Open-source voice &amp; screen agent for macOS</text>
+  <text x="282" y="252" font-family="SF Pro Text, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19" fill="#9CA3AF">Fast compound browser &amp; app routing · Gemini Live voice · Safety-gated control</text>
+  <!-- Pills -->
+  <g font-family="SF Mono, Menlo, monospace" font-size="14" font-weight="600">
+    <rect x="282" y="280" width="160" height="32" rx="16" fill="#18181D" stroke="#D4AF37" stroke-width="1.2"/>
+    <text x="362" y="301" text-anchor="middle" fill="#F2D16B">macOS x86_64+</text>
+    <rect x="456" y="280" width="142" height="32" rx="16" fill="#18181D" stroke="#B91C1C" stroke-width="1.2"/>
+    <text x="527" y="301" text-anchor="middle" fill="#FCA5A5">Gemini Live</text>
+    <rect x="612" y="280" width="182" height="32" rx="16" fill="#18181D" stroke="#3F3F46" stroke-width="1.2"/>
+    <text x="703" y="301" text-anchor="middle" fill="#D1D5DB">Skydive Alternative</text>
+    <rect x="808" y="280" width="108" height="32" rx="16" fill="#18181D" stroke="#3F3F46" stroke-width="1.2"/>
+    <text x="862" y="301" text-anchor="middle" fill="#D1D5DB">MIT</text>
+  </g>
+</svg>

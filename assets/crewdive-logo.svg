@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="CrewDive logo mark">
+  <defs>
+    <linearGradient id="cd-gold" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F2D16B"/>
+      <stop offset="55%" stop-color="#D4AF37"/>
+      <stop offset="100%" stop-color="#9A7618"/>
+    </linearGradient>
+    <linearGradient id="cd-crimson" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#DC2626"/>
+      <stop offset="100%" stop-color="#7F1D1D"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="#0A0A0C"/>
+  <rect x="6" y="6" width="116" height="116" rx="23" fill="#18181D" stroke="url(#cd-gold)" stroke-width="2.5"/>
+  <!-- Stylized downward-vectoring wing / diving chevron -->
+  <path d="M28 42 L64 26 L100 42 L64 98 Z" fill="none" stroke="url(#cd-gold)" stroke-width="7" stroke-linejoin="round"/>
+  <path d="M44 50 L64 78 L84 50" fill="none" stroke="url(#cd-crimson)" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="64" cy="40" r="6" fill="url(#cd-gold)"/>
+</svg>
