@@ -1,11 +1,14 @@
 """Per-run bridge from the streaming planner to an acknowledging client."""
 
+import asyncio
 import base64
 import math
 import os
+import subprocess
 import uuid
 from contextlib import suppress
 from io import BytesIO
+from urllib.parse import urlsplit
 
 from PIL import Image
 from .. import draw
@@ -15,10 +18,42 @@ from ..brain.loop import STOPPED_BEFORE_SEND, Brain
 from ..clock import ActionTiming
 from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
 from ..elements import _clean_text
+from ..open_links import link_error
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
 from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside
 from ..tasks.routines import Recording
+
+_MAC_BROWSERS = {
+    "google chrome": "Google Chrome",
+    "chrome": "Google Chrome",
+    "google chrome canary": "Google Chrome Canary",
+    "chrome canary": "Google Chrome Canary",
+    "safari": "Safari",
+    "brave browser": "Brave Browser",
+    "brave": "Brave Browser",
+    "microsoft edge": "Microsoft Edge",
+    "edge": "Microsoft Edge",
+    "firefox": "Firefox",
+    "arc": "Arc",
+}
+_MAC_BROWSER_CANONICAL = frozenset(_MAC_BROWSERS.values())
+
+
+def macos_open_url_in_browser(browser: str, url: str, background: bool = False) -> tuple[bool, str | None]:
+    """Open an http(s) URL in an allowlisted macOS browser without shell=True."""
+    if browser not in _MAC_BROWSER_CANONICAL:
+        return False, "open_failed"
+    if link_error(url) is not None or urlsplit(url).scheme not in {"http", "https"}:
+        return False, "open_invalid_url"
+    argv = ["/usr/bin/open", *(["-g"] if background else []), "-a", browser, url]
+    try:
+        proc = subprocess.run(argv, shell=False, check=False, timeout=5, capture_output=True)
+    except subprocess.TimeoutExpired:
+        return False, "open_timeout"
+    except OSError:
+        return False, "open_failed"
+    return (True, None) if proc.returncode == 0 else (False, "open_failed")
 
 
 def target(cmd, frame):
@@ -327,9 +362,40 @@ class WireSink(Executor):
             # after recovery this line still belongs to its pre-hold frame.
             return ExecResult(cmd, error=s.held_message())
         s.sent_cmd_id = s.cmd_id
+        # In whole-screen mode on macOS, the existing Freefall.app passes no
+        # browser to NSWorkspace.open(url), sending URLs to Safari even right
+        # after `open "Google Chrome"`. Route approved http(s) URLs to the last
+        # browser Freefall explicitly opened (via strict allowlist + argv array).
+        if (
+            cmd.verb == "open"
+            and s.browser_opener is not None
+            and s.mode in ("drive", "background")
+            and s.target_app is None
+            and resolve_platform(s.platform) == "macos"
+            and s.last_opened_browser in _MAC_BROWSER_CANONICAL
+        ):
+            target_text = cmd.args["text"].strip()
+            if urlsplit(target_text).scheme in {"http", "https"} and link_error(target_text) is None:
+                ok, err = await asyncio.to_thread(
+                    s.browser_opener, s.last_opened_browser, target_text, s.mode == "background"
+                )
+                if not ok:
+                    return ExecResult(cmd, error=err or "open_failed")
+                acked = s.clock.now()
+                s.acted.append((acked, cmd.verb, cmd.raw))
+                s.action_times.append(
+                    dict(line=cmd.raw, frame_t=frame.t, decided_t=decided, posted_t=acked, acked_t=acked)
+                )
+                return ExecResult(cmd, posted_t=acked)
         reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
         if not reply or reply.get("ok") is not True:
             return ExecResult(cmd, error=(reply or {}).get("error") or "no acknowledgement")
+        if cmd.verb == "open" and resolve_platform(s.platform) == "macos":
+            raw_open = cmd.args["text"].strip()
+            if not urlsplit(raw_open).scheme:
+                key = " ".join(raw_open.lower().removesuffix(".app").split())
+                if mapped := _MAC_BROWSERS.get(key):
+                    s.last_opened_browser = mapped
         if cmd.verb in MUTATING:
             acked = s.clock.now()
             s.acted.append((acked, cmd.verb, cmd.raw))

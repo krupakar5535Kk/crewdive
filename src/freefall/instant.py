@@ -67,25 +67,36 @@ _MAC_APP_ALIASES = {
     "sublime": "Sublime Text",
     "chatgpt": "ChatGPT",
 }
+_BROWSER_ALT = r"(?:chrome|google chrome|safari|brave|brave browser|edge|microsoft edge|firefox|arc)"
+_SITE_ALT = r"(?:youtube|google|gmail|chatgpt)"
+_OPT_ART = r"(?:(?:the|a|an)\s+)?"
+_SEARCH_VERB = r"(?:search(?:\s+for)?|ask|find|play|look\s+up)"
+_NON_QUERY_TRAILING = re.compile(r"\s(?:for me|right now|quickly|bro)$", re.I)
 _TENGLISH_OPEN = re.compile(r"^(?:the |my )?([^ ]+(?: [^ ]+){0,3}) open (?:chey|cheyyi|cheyi|cheyandi)$", re.I)
 _IN_BROWSER_OPEN = re.compile(
-    r"^(?:in|on|using)\s+(?:the\s+)?(chrome|google chrome|safari|brave|brave browser|edge|microsoft edge|firefox|arc)"
-    r"\s+open\s+(?:the\s+)?(.+)$",
+    rf"^(?:in|on|using)\s+{_OPT_ART}({_BROWSER_ALT})[,]?\s+open\s+{_OPT_ART}(.+)$",
+    re.I,
+)
+_OPEN_SITE_IN_BROWSER_AND_SEARCH = re.compile(
+    rf"^open\s+{_OPT_ART}({_SITE_ALT})(?:\s+for\s+me)?\s+(?:in|on|using)\s+{_OPT_ART}({_BROWSER_ALT})\s+and\s+{_SEARCH_VERB}\s+(.+)$",
     re.I,
 )
 _OPEN_IN_BROWSER = re.compile(
-    r"^open\s+(?:the\s+)?(.+?)\s+(?:in|on|using)\s+(?:the\s+)?(chrome|google chrome|safari|brave|brave browser|edge|microsoft edge|firefox|arc)$",
+    rf"^open\s+{_OPT_ART}(.+?)(?:\s+for\s+me)?\s+(?:in|on|using)\s+{_OPT_ART}({_BROWSER_ALT})(?:\s+(?:for me|right now|quickly|bro))?$",
     re.I,
 )
-_COMPOUND_OPEN = re.compile(r"^open\s+(?:the\s+|my\s+)?(.+?)(?:\s+(?:app|application))?\s+and\s+(.+)$", re.I)
+_COMPOUND_OPEN = re.compile(
+    r"^open\s+(?:(?:the|a|an|my)\s+)?(.+?)(?:\s+(?:app|application))?(?:\s+for\s+me)?\s+and\s+(.+)$",
+    re.I,
+)
 _OPEN_AND_SEARCH_SITE = re.compile(
-    r"^(?:open\s+(?:the\s+)?)?(youtube|google|chatgpt)\s+and\s+(?:search(?:\s+for)?|ask|find|play)\s+(.+)$",
+    rf"^(?:open\s+{_OPT_ART})?({_SITE_ALT})(?:\s+for\s+me)?\s+and\s+{_SEARCH_VERB}\s+(.+)$",
     re.I,
 )
 _SEARCH_ON_SITE = re.compile(
-    r"^(?:(?:search(?:\s+for)?|play)\s+(.+?)\s+(?:on|in)\s+(youtube|google|chatgpt)"
-    r"|(?:search|ask)\s+(youtube|google|chatgpt)\s+(?:for|about)?\s*(.+)"
-    r"|(?:on|in)\s+(youtube|google|chatgpt)[,:]?\s+(?:search(?:\s+for)?|ask|play)\s+(.+))$",
+    rf"^(?:(?:search(?:\s+for)?|ask|play|look\s+up)\s+(.+?)\s+(?:on|in)\s+{_OPT_ART}(youtube|google|chatgpt)"
+    rf"|(?:search|ask)\s+{_OPT_ART}(youtube|google|chatgpt)\s+(?:for|about)?\s*(.+)"
+    rf"|(?:on|in)\s+{_OPT_ART}(youtube|google|chatgpt)[,:]?\s+(?:search(?:\s+for)?|ask|play|look\s+up)\s+(.+))$",
     re.I,
 )
 _DESK_ACTION_GUARD = re.compile(
@@ -94,8 +105,12 @@ _DESK_ACTION_GUARD = re.compile(
     r"|\b(?:second|third|fourth|fifth|left|right|top|bottom|this|that)\s+(?:video|link|result|button|item|email|file|tab)\b)",
     re.I,
 )
-_SHELL_BAD = re.compile(r"[`$;|<>]|\$\(")
-_POLITE = re.compile(r"^(?:please\s+|hey\s+freefall[,\s]+|freefall[,\s]+|can you\s+|could you\s+)+", re.I)
+_SHELL_BAD = re.compile(r"[`$;|<>]|\$\(|&&")
+# Bounded prefix loop avoids nested \s+ backtracking on padded inputs.
+_LEADING_FILLER = re.compile(
+    r"^(?:hey\s+freefall|hey\s+crewdive|go\s+ahead\s+and|can\s+you|could\s+you|please|hey|hi|okay|ok|crewdive|freefall|just|now)(?:[,:\s]+|$)",
+    re.I,
+)
 # For trailing words (also app, folder and key below), match only the last
 # separator and strip the rest. On a miss, \s+ retries at every space in a run.
 _PLEASE_SUFFIX = re.compile(r"\splease[.!]*$", re.I)
@@ -243,15 +258,28 @@ def _safe_query_url(engine: str, query: str) -> str | None:
     return search_url(engine, q)
 
 
+def _strip_leading_fillers(text: str) -> str:
+    """Strip conversational prefixes cleanly without regex backtracking or touching query text."""
+    cur = text.strip()
+    for _ in range(8):
+        m = _LEADING_FILLER.match(cur)
+        if not m:
+            break
+        cur = cur[m.end() :].lstrip()
+    return cur
+
+
 def _match_site_or_search_tail(tail: str) -> tuple[str, ...] | None:
     """Match a site open or site search tail safely, returning ordered open URLs."""
     t = tail.strip().rstrip(" .!?")
     if not t or _DESK_ACTION_GUARD.search(t):
         return None
     low = t.lower()
-    if m := re.fullmatch(r"(?:(?:open|go to|visit|launch)\s+)?(?:the\s+)?(youtube|google|gmail|chatgpt)", low):
+    if m := re.fullmatch(
+        rf"(?:(?:open|go to|visit|launch)\s+)?{_OPT_ART}({_SITE_ALT})(?:\s+(?:for me|right now|quickly|bro))?", low
+    ):
         return (KNOWN_SITES[m.group(1)],)
-    if m := re.fullmatch(r"search(?:\s+for)?\s+(youtube|google|gmail|chatgpt)\s+and\s+open\s+it", low):
+    if m := re.fullmatch(rf"search(?:\s+for)?\s+{_OPT_ART}({_SITE_ALT})\s+and\s+open\s+it", low):
         return (KNOWN_SITES[m.group(1)],)
     if m := _OPEN_AND_SEARCH_SITE.fullmatch(t):
         url = _safe_query_url(m.group(1), m.group(2))
@@ -264,7 +292,7 @@ def _match_site_or_search_tail(tail: str) -> tuple[str, ...] | None:
         else:
             url = _safe_query_url(m.group(5), m.group(6))
         return (url,) if url else None
-    if m := re.fullmatch(r"(?:search(?:\s+for)?|ask|find|play)\s+(.+)", t, re.I):
+    if m := re.fullmatch(rf"{_SEARCH_VERB}\s+(.+)", t, re.I):
         return None  # bare search without site stays safe/explicit unless matched elsewhere
     return None
 
@@ -273,27 +301,39 @@ def _match_browser_or_site_open(s: str, platform: str | None) -> Intent | None:
     """Match fast single/compound browser, YouTube, Gmail, Google, and ChatGPT commands."""
     if len(s) > 260 or "  " in s or _DESK_ACTION_GUARD.search(s):
         return None
+    s_non_query = _NON_QUERY_TRAILING.sub("", s).strip()
     # "chrome open chey"
     if resolve_platform(platform) == "macos":
-        if m := _TENGLISH_OPEN.fullmatch(s):
+        if m := _TENGLISH_OPEN.fullmatch(s_non_query):
             app_name = _resolve_app_target(m.group(1).strip(), platform)
             if _OPEN_NAME.match(app_name):
                 return Intent("open", targets=(app_name,))
-    # "in Chrome open YouTube [and search ...]"
+    # "in [the] Chrome[,] open [the] YouTube [and search ...]"
     if m := _IN_BROWSER_OPEN.fullmatch(s):
         browser = _resolve_app_target(m.group(1).strip(), platform)
         tail = m.group(2).strip()
         if urls := _match_site_or_search_tail(tail):
             return Intent("open", targets=(browser, *urls))
         return None
-    # "open YouTube [and search ...] in Chrome"
+    # "open [the] YouTube in [the] Chrome and search/ask/find/play <query>"
+    if m := _OPEN_SITE_IN_BROWSER_AND_SEARCH.fullmatch(s):
+        site = m.group(1).strip().lower()
+        browser = _resolve_app_target(m.group(2).strip(), platform)
+        query = m.group(3)
+        if site == "gmail":
+            return None
+        url = _safe_query_url(site, query)
+        if url:
+            return Intent("open", targets=(browser, url))
+        return None
+    # "open [the] YouTube in [the] Chrome"
     if m := _OPEN_IN_BROWSER.fullmatch(s):
         tail = m.group(1).strip()
         browser = _resolve_app_target(m.group(2).strip(), platform)
         if urls := _match_site_or_search_tail(tail):
             return Intent("open", targets=(browser, *urls))
         return None
-    # "open Chrome and go to YouTube" / "open Chrome and search YouTube and open it" / "open Chrome and open YouTube and search ..."
+    # "open Chrome and go to YouTube" / "open Chrome and search YouTube and open it" / "open ChatGPT [for me] and ask ..."
     if m := _COMPOUND_OPEN.fullmatch(s):
         first = m.group(1).strip()
         tail = m.group(2).strip()
@@ -305,12 +345,12 @@ def _match_browser_or_site_open(s: str, platform: str | None) -> Intent | None:
         # "open YouTube and search best music" / "open ChatGPT and ask best mobiles under 15k"
         first_low = first.lower()
         if first_low in {"youtube", "google", "chatgpt"}:
-            if sm := re.fullmatch(r"(?:search(?:\s+for)?|ask|find|play)\s+(.+)", tail, re.I):
+            if sm := re.fullmatch(rf"{_SEARCH_VERB}\s+(.+)", tail, re.I):
                 url = _safe_query_url(first_low, sm.group(1))
                 if url:
                     return Intent("open", targets=(url,))
             return None
-    # Direct site searches: "search best music on YouTube", "play best music on YouTube", "ask ChatGPT ..."
+    # Direct site searches: "search best music on [the] YouTube", "play best music on YouTube", "ask [the] ChatGPT ..."
     if m := _SEARCH_ON_SITE.fullmatch(s):
         if m.group(1):
             url = _safe_query_url(m.group(2), m.group(1))
@@ -321,8 +361,11 @@ def _match_browser_or_site_open(s: str, platform: str | None) -> Intent | None:
         if url:
             return Intent("open", targets=(url,))
     # Single known web sites (keep bare "open YouTube" literal to preserve v0.3.0 app-refusal contract).
-    if m := re.fullmatch(r"open\s+(?:the\s+)?(google|gmail|chatgpt)", s, re.I):
+    if m := re.fullmatch(rf"open\s+{_OPT_ART}(google|gmail|chatgpt)", s_non_query, re.I):
         return Intent("open", targets=(KNOWN_SITES[m.group(1).lower()],))
+    # Single known browser with optional conversational trailing filler ("open the Chrome right now").
+    if m := re.fullmatch(rf"open\s+{_OPT_ART}({_BROWSER_ALT})", s_non_query, re.I):
+        return Intent("open", text=_resolve_app_target(m.group(1).strip(), platform))
     return None
 
 
@@ -356,7 +399,7 @@ def match(
         return None
     # Do this before stripping sentence punctuation: a final dot or ! may
     # belong to the address. Keep multi-part requests on the planner path.
-    request = _POLITE.sub("", text.strip())
+    request = _strip_leading_fillers(text)
     if please := _PLEASE_SUFFIX.search(request):
         request = request[: please.start()].rstrip().removesuffix(",")
     if match_open := re.fullmatch(r"open\s+(.+)", request, re.I):

@@ -25,17 +25,18 @@ from typing import Any
 
 from PIL import Image, ImageChops
 
-from .. import draw
+from .. import draw, instant
 from ..audio.utterance import is_stop
 from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
 from ..decide.base import Question
+from ..redact import redact
 from ..types import Frame, ToolSpec
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
 from .resolve import Found, Resolver
 
 LIVE_PROMPT = f"""You are Freefall, a voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
 
-Act with tools as soon as the request is clear, even mid-sentence; harmless steps need no permission. Keep spoken replies to a few words and never read out coordinates.
+Act with tools immediately whenever the request asks to open an app/site, search, scroll, click, type, or navigate — NEVER answer verbally ("Sure, opening...") without calling a tool first. Harmless steps need no permission. Keep spoken replies to a few words and never read out coordinates.
 
 Tools:
 - act(lines): run Freefall command lines in order, one per item:
@@ -43,6 +44,7 @@ Tools:
     click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
     type "text"        press enter         press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300
   Prefer open for apps and sites (one fast step): e.g. open "Google Chrome" then open "https://www.youtube.com/results?search_query=best+music", or open "https://chatgpt.com/?q=best+mobiles+under+15k". Never use Spotlight/clicking Dock when open works.
+  If a tool returns dedup=true ("already executed"), do NOT retry or open duplicate tabs — just confirm briefly.
   @"target" is a short description of a visible element ("search field", "Search button", "second result"); Freefall locates it. A ref from find (@t1) also works. Never write pixel coordinates.
   To fill a field: click @"the field", then type "text", then press enter if it should submit.
 - find(target): check whether an element exists and where; returns a ref like t1.
@@ -55,6 +57,36 @@ Tools:
 - task(op, text): op "delegate" hands long or multi-app jobs to the planner/fast router (always pass the user's COMPLETE multi-step instruction verbatim — never truncate "open Chrome and search YouTube for best music" down to "open Chrome"), "add" notes a task for later, "status" lists tasks, "stop" stops the delegated job.
 
 If a tool fails, fix it or tell the user in a few words. If the user corrects you, follow the correction. Spelled letters ("J E V") mean that exact word."""
+
+INSTANT_DEDUP_S = 6.0
+HYBRID_TAB_KEYS = frozenset({("control", "tab"), ("control", "shift", "tab")})
+_TYPE_ARG_RX = re.compile(r'^(type\s+)"(?:\\.|[^"\\])*"', re.I)
+_SPOKEN_TYPE_RX = re.compile(r"^\s*(type)\s+.+$", re.I)
+
+
+def _safe_log_line(line: str) -> str:
+    """Redact typed text payloads and secrets before writing to brain.log."""
+    raw = (line or "").replace("\n", " ").strip()
+    cleaned = _TYPE_ARG_RX.sub(r'\1"<redacted>"', raw)
+    if cleaned == raw:
+        cleaned = _SPOKEN_TYPE_RX.sub(r"\1 <redacted>", raw)
+    return redact(cleaned)[:160]
+
+
+def _safe_log_args(args: dict[str, Any]) -> str:
+    safe: dict[str, Any] = {}
+    for k, v in (args or {}).items():
+        if k == "lines" and isinstance(v, list):
+            safe[k] = [_safe_log_line(str(item)) for item in v[:12]]
+        elif k == "lines" and isinstance(v, str):
+            safe[k] = [_safe_log_line(item) for item in v.splitlines()[:12] if item.strip()]
+        else:
+            safe[k] = redact(str(v).replace("\n", " "))[:120]
+    return json.dumps(safe, ensure_ascii=False)[:260]
+
+
+def _is_open_only(lines: tuple[str, ...]) -> bool:
+    return bool(lines) and all(line.strip().lower().startswith("open ") for line in lines)
 
 ACT_LINE_LIMIT = 12
 OUT_RATE = 24_000  # the agent's voice, PCM16 mono, to the client
@@ -315,6 +347,10 @@ class LiveAgent:
         # Set by a spoken "stop" until the user speaks again: the agent's
         # voice is dropped and its tool calls (duplex ones come late) refused.
         self.heard_stop = False
+        # Hybrid instant fast-path state: dedup recent open commands so both
+        # finalized transcripts and Gemini's follow-up tool_call never double-open.
+        self._recent_open_lines: list[tuple[float, str]] = []
+        self._instant_checked_utterance = False
 
     # ---------------------------------------------------------------- lifecycle
     async def start(self) -> None:
@@ -488,18 +524,36 @@ class LiveAgent:
                     self._cancelled_calls.add(cid_str)
                     task.cancel()
         elif ev.kind == "transcript_in":
-            self.user_text = (self.user_text + ev.text) if not ev.final else ev.text
+            if not ev.final:
+                self.user_text += ev.text
+            elif ev.text:
+                prev = self.user_text.strip()
+                cur = ev.text.strip()
+                if prev and cur and not cur.lower().startswith(prev[: min(len(prev), 12)].lower()):
+                    self.user_text = (self.user_text + ev.text).strip()
+                else:
+                    self.user_text = ev.text
+            # final=True with empty text preserves accumulated chunks.
             self.trace.append({"t": round(s.clock.now(), 3), "user": self.user_text[-200:]})
             await s.emit("live.transcript", role="user", text=self.user_text[-400:], final=ev.final)
-            if ev.final and self.duplex and is_stop(ev.text):
-                await self._spoken_stop()
+            if ev.final:
+                print(
+                    f"live_in final=True chars={len(self.user_text)} text={_safe_log_line(self.user_text)!r}",
+                    flush=True,
+                )
+                if self.duplex and is_stop(self.user_text):
+                    await self._spoken_stop()
+                else:
+                    self._schedule_hybrid_instant(self.user_text)
         elif ev.kind == "transcript_out":
             if self.heard_stop:
                 return
+            self._schedule_hybrid_instant(self.user_text)
             self.agent_text += ev.text
             await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=False)
         elif ev.kind == "audio_out":
             if self.speak and not self.heard_stop:
+                self._schedule_hybrid_instant(self.user_text)
                 now = s.clock.now()
                 self.playing_until = max(now, self.playing_until) + len(ev.audio) / 2 / OUT_RATE
                 await s.emit_media(3, ev.audio)
@@ -508,6 +562,7 @@ class LiveAgent:
             self.trace.append({"t": round(s.clock.now(), 3), "vad": "start" if ev.active else "end"})
             if ev.active:
                 self.user_text = ""
+                self._instant_checked_utterance = False
                 if self.duplex:
                     self.heard_stop = False
                     await self._barge_in()
@@ -519,10 +574,13 @@ class LiveAgent:
             self.metrics.interrupts += 1
             await s.emit("live.activity", who="agent", active=False, interrupted=True)
         elif ev.kind == "turn_complete":
+            self._schedule_hybrid_instant(self.user_text)
             if self.agent_text.strip():
                 self.trace.append({"t": round(s.clock.now(), 3), "agent": self.agent_text[-200:]})
                 await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=True)
             self.agent_text = ""
+            self.user_text = ""
+            self._instant_checked_utterance = False
         elif ev.kind == "usage" and ev.usage:
             self.metrics.usage.add(ev.usage)
         elif ev.kind == "error":
@@ -558,6 +616,95 @@ class LiveAgent:
         await s.emit("live.activity", who="agent", active=False, interrupted=True)
         await s.stop()
 
+    # -------------------------------------------------------- hybrid instant
+    def _prune_recent_opens(self, now: float) -> None:
+        self._recent_open_lines = [(t, line) for t, line in self._recent_open_lines if 0 <= now - t <= INSTANT_DEDUP_S]
+
+    def _is_recent_open_dup(self, batch: tuple[str, ...]) -> bool:
+        if not _is_open_only(batch):
+            return False
+        now = self.s.clock.now()
+        self._prune_recent_opens(now)
+        seen = {line for _, line in self._recent_open_lines}
+        return all(line.strip() in seen for line in batch)
+
+    def _record_recent_opens(self, batch: tuple[str, ...]) -> None:
+        if not _is_open_only(batch):
+            return
+        now = self.s.clock.now()
+        self._prune_recent_opens(now)
+        for line in batch:
+            norm = line.strip()
+            self._recent_open_lines.append((now, norm))
+
+    def _schedule_hybrid_instant(self, text: str) -> None:
+        if self._instant_checked_utterance or self.heard_stop or self.closed:
+            return
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return
+        s = self.s
+        if getattr(s, "mode", None) == "guide" or is_stop(cleaned):
+            return
+        front = getattr(s, "state", {}).get("frontmost_app") if isinstance(getattr(s, "state", None), dict) else None
+        app = getattr(s, "target_app", None) or (front if isinstance(front, str) else None)
+        intent = instant.match(
+            cleaned,
+            last_scroll=getattr(s, "last_scroll", None),
+            now=s.clock.now(),
+            platform=getattr(s, "platform", None),
+            app=app,
+        )
+        if intent is None:
+            return
+        if intent.kind not in ("open", "scroll") and not (intent.kind == "press" and intent.keys in HYBRID_TAB_KEYS):
+            return
+        self._instant_checked_utterance = True
+        task = asyncio.create_task(self._run_hybrid_instant(cleaned, intent))
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+
+    async def _run_hybrid_instant(self, text: str, intent: instant.Intent) -> None:
+        t0 = self.s.clock.now()
+        frame = self.s.ring.newest()
+        width, height = (frame.width, frame.height) if frame is not None else (0, 0)
+        try:
+            lines = instant.plan(intent, width, height)
+        except instant.InstantError as exc:
+            print(
+                f"live_in={_safe_log_line(text)!r} route=instant tool=act ok=False elapsed_ms=0 error={redact(str(exc))[:120]}",
+                flush=True,
+            )
+            return
+        result = await self.tool_act(lines)
+        ms = round((self.s.clock.now() - t0) * 1000)
+        ok = bool(result.get("ok", False))
+        err = f" error={redact(str(result.get('error', '')))[:160]}" if not ok else ""
+        route = "dedup" if result.get("dedup") else "instant"
+        print(
+            f"live_in={_safe_log_line(text)!r} route={route} tool=act lines={_safe_log_args({'lines': lines})} ok={ok} elapsed_ms={ms}{err}",
+            flush=True,
+        )
+        self.trace.append(
+            {
+                "t": round(t0, 3),
+                "ms": ms,
+                "route": route,
+                "tool": "act",
+                "args": {"lines": lines},
+                "result": result,
+            }
+        )
+        if ok and not result.get("dedup") and not self.duplex:
+            try:
+                await self.backend.send_text(
+                    "[Freefall note] Already executed: "
+                    + "; ".join(lines)
+                    + ". Do not repeat these commands; confirm briefly."
+                )
+            except Exception as exc:
+                self.metrics.errors.append(f"hybrid note: {exc}"[:200])
+
     # ------------------------------------------------------------------- tools
     async def _tool(self, ev: LiveEvent) -> None:
         t0 = self.s.clock.now()
@@ -587,14 +734,17 @@ class LiveAgent:
             result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:200]}
         done = self.s.clock.now()
         self.last_tool_t = done
+        ok = bool(result.get("ok", True))
+        route = "dedup" if result.get("dedup") else ("planner" if ev.name == "task" and ev.args.get("op") == "delegate" else "live_act" if ev.name == "act" else f"live_{ev.name}")
         self.metrics.tool_calls.append(
-            {"t": t0, "done_t": done, "name": ev.name, "args": ev.args, "ok": bool(result.get("ok", True))}
+            {"t": t0, "done_t": done, "name": ev.name, "args": ev.args, "ok": ok}
         )
         self.trace.append(
-            {"t": round(t0, 3), "ms": round((done - t0) * 1000), "tool": ev.name, "args": ev.args, "result": result}
+            {"t": round(t0, 3), "ms": round((done - t0) * 1000), "route": route, "tool": ev.name, "args": ev.args, "result": result}
         )
+        err = f" error={redact(str(result.get('error', '')))[:160]}" if not ok else ""
         print(
-            f"live tool {ev.name} ok={bool(result.get('ok', True))} {round((done - t0) * 1000)} ms",
+            f"live tool={ev.name} route={route} args={_safe_log_args(ev.args)} ok={ok} elapsed_ms={round((done - t0) * 1000)}{err}",
             flush=True,
         )
         await self._reply(ev, result)
@@ -690,6 +840,8 @@ class LiveAgent:
         async with self.act_lock:
             if self.denials != denials:
                 return {"ok": False, "done": done, "error": QUEUED_AFTER_DENY}
+            if self._is_recent_open_dup(batch):
+                return {"ok": True, "dedup": True, "done": [], "note": "already executed"}
             # One turn for the whole batch: a typed request, an instant
             # command or a delegated task cannot start between two lines
             # (while the next target is looked up) and act in the middle.
@@ -712,6 +864,9 @@ class LiveAgent:
                         if act_denied(status):
                             self.denials += 1
                         return {"ok": False, "done": done, "error": status}
+            self._record_recent_opens(batch)
+            if _is_open_only(batch):
+                self._instant_checked_utterance = True
         return {"ok": True, "done": done}
 
     async def tool_draw(self, lines: list[str] | str = ()) -> dict:

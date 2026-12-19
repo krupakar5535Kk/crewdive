@@ -277,6 +277,8 @@ class Session:
         self._last_note_id = 0
         self.serial = 0
         self.sent_cmd_id = None  # the last cmd_id sent in computer.commands (dispatch.py)
+        self.browser_opener = None  # injected by serve() on macOS so explicit browser opens keep URLs there
+        self.last_opened_browser = None
         self.pending = {}
         self.audio = bytearray()
         # Push to talk ran past MAX_TALK_S: the rest is dropped and input.audio.end says so.

@@ -650,6 +650,58 @@ def test_open_refusals_stay_instant_and_never_call_planner(
             "open ChatGPT in Chrome",
             ['open "Google Chrome"', 'open "https://chatgpt.com"'],
         ),
+        (
+            "open the YouTube in the Chrome",
+            ['open "Google Chrome"', 'open "https://www.youtube.com"'],
+        ),
+        (
+            "in the Chrome open the YouTube",
+            ['open "Google Chrome"', 'open "https://www.youtube.com"'],
+        ),
+        (
+            "in the Chrome, open the YouTube",
+            ['open "Google Chrome"', 'open "https://www.youtube.com"'],
+        ),
+        (
+            "open the YouTube in the Chrome and search best music",
+            ['open "Google Chrome"', 'open "https://www.youtube.com/results?search_query=best+music"'],
+        ),
+        (
+            "open the YouTube in the Chrome and search for the best music",
+            ['open "Google Chrome"', 'open "https://www.youtube.com/results?search_query=the+best+music"'],
+        ),
+        (
+            "open ChatGPT and search what is the best and top five laptops",
+            ['open "https://chatgpt.com/?q=what+is+the+best+and+top+five+laptops"'],
+        ),
+        (
+            "please can you open the ChatGPT for me and ask top 5 laptops",
+            ['open "https://chatgpt.com/?q=top+5+laptops"'],
+        ),
+        (
+            "open ChatGPT and ask write a poem for me",
+            ['open "https://chatgpt.com/?q=write+a+poem+for+me"'],
+        ),
+        ("hey crewdive open the Chrome right now", ['open "Google Chrome"']),
+        ("ok please just open Gmail", ['open "https://mail.google.com"']),
+        ("go ahead and open the Google", ['open "https://www.google.com"']),
+        ("open the Chrome bro", ['open "Google Chrome"']),
+        (
+            "ask what is the best and top five laptops on the ChatGPT",
+            ['open "https://chatgpt.com/?q=what+is+the+best+and+top+five+laptops"'],
+        ),
+        (
+            "search best music on the YouTube",
+            ['open "https://www.youtube.com/results?search_query=best+music"'],
+        ),
+        (
+            "open ChatGPT and look up best laptops",
+            ['open "https://chatgpt.com/?q=best+laptops"'],
+        ),
+        (
+            "open YouTube and search AT&T plans",
+            ['open "https://www.youtube.com/results?search_query=AT%26T+plans"'],
+        ),
     ],
 )
 def test_v030_fast_browser_site_and_chatgpt_routing(text, expected_lines):
@@ -664,13 +716,21 @@ def test_v030_fast_browser_site_and_chatgpt_routing(text, expected_lines):
 @pytest.mark.parametrize(
     "text",
     [
+        "click the first video",
         "click the second video",
+        "click the second link",
+        "read this page",
+        "what is on my screen",
         "open the link on the left",
         "delete this email",
         "search my files",
         "open YouTube and search `rm -rf /`",
         "open ChatGPT and ask hello; whoami",
+        "open ChatGPT and ask hello && whoami",
+        "open ChatGPT and ask a | cat /etc/passwd",
         "open YouTube and search $(id)",
+        "open the YouTube in the Chrome and search $(id)",
+        "open the YouTube in the Chrome and search foo; rm -rf /",
         "in Chrome open YouTube and click Sign in",
     ],
 )
@@ -683,6 +743,8 @@ def test_v030_live_prompt_includes_open_and_no_truncation():
 
     assert 'open "App"' in LIVE_PROMPT
     assert "COMPLETE multi-step instruction" in LIVE_PROMPT
+    assert "NEVER answer verbally" in LIVE_PROMPT
+    assert "dedup=true" in LIVE_PROMPT
     task_tool = next(t for t in TOOLS if t.name == "task")
     assert "COMPLETE multi-step instruction" in task_tool.description
 
@@ -701,5 +763,197 @@ def test_v030_compound_open_stops_on_first_step_error(monkeypatch):
             assert "open_failed" in err["message"]
             await asyncio.wait_for(s.job, 1)
             assert s.stopped and not s.acted
+
+    asyncio.run(run())
+
+
+def test_v030_live_hybrid_transcript_runs_and_dedups():
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from freefall.live.agent import LiveAgent, _safe_log_args, _safe_log_line
+    from freefall.live.base import LiveEvent
+
+    assert "<redacted>" in _safe_log_line('type "super-secret-value"')
+    assert "<redacted>" in _safe_log_line("type super-secret-value")
+    assert "super-secret-value" not in _safe_log_args({"lines": ['type "super-secret-value"']})
+
+    class Clock:
+        def __init__(self):
+            self.t = 100.0
+
+        def now(self):
+            return self.t
+
+    class FakeSession:
+        def __init__(self, mode="drive"):
+            self.clock = Clock()
+            self.mode = mode
+            self.platform = "macos"
+            self.state = {"frontmost_app": "Finder"}
+            self.target_app = None
+            self.last_scroll = None
+            self.calls = []
+            self.emitted = []
+            self.ring = SimpleNamespace(newest=lambda: SimpleNamespace(width=1280, height=800))
+
+        @contextmanager
+        def live_turn(self):
+            yield True
+
+        async def live_act(self, lines):
+            self.calls.extend(lines)
+            return [f"{line} (ok)" for line in lines]
+
+        async def emit(self, kind, **data):
+            self.emitted.append((kind, data))
+
+    async def run():
+        s = FakeSession(mode="drive")
+        backend = SimpleNamespace(
+            full_duplex=False,
+            send_text=AsyncMock(),
+            send_tool_result=AsyncMock(),
+        )
+        agent = LiveAgent(s, backend, None, None)
+
+        # Case 1: finalized transcript triggers hybrid open immediately, and follow-up
+        # Gemini act() calls (full batch or URL-only subset) dedup cleanly.
+        await agent._on_event(
+            LiveEvent("transcript_in", text="open the YouTube in the Chrome and search best music", final=True)
+        )
+        await asyncio.gather(*list(agent.tasks))
+        expected = [
+            'open "Google Chrome"',
+            'open "https://www.youtube.com/results?search_query=best+music"',
+        ]
+        assert s.calls == expected
+        backend.send_text.assert_awaited_once()
+        assert "Already executed" in backend.send_text.await_args.args[0]
+
+        dup_full = await agent.tool_act(expected)
+        dup_sub = await agent.tool_act([expected[1]])
+        assert dup_full.get("ok") is True and dup_full.get("dedup") is True
+        assert dup_sub.get("ok") is True and dup_sub.get("dedup") is True
+        assert s.calls == expected
+
+        # Turn completes -> next utterance works without needing an activity event.
+        await agent._on_event(LiveEvent("turn_complete"))
+        await agent._on_event(LiveEvent("transcript_in", text="open the ", final=False))
+        await agent._on_event(LiveEvent("transcript_in", text="ChatGPT and ask top 5 laptops", final=False))
+        await agent._on_event(LiveEvent("transcript_in", text="", final=True))
+        await asyncio.gather(*list(agent.tasks))
+        assert s.calls == expected + ['open "https://chatgpt.com/?q=top+5+laptops"']
+
+        # After dedup window expires, repeating the same command runs again.
+        s.clock.t += 10.0
+        await agent._on_event(LiveEvent("turn_complete"))
+        await agent._on_event(LiveEvent("transcript_in", text="open Gmail", final=False))
+        await agent._on_event(LiveEvent("transcript_out", text="Sure, opening Gmail!"))
+        await asyncio.gather(*list(agent.tasks))
+        assert s.calls[-1] == 'open "https://mail.google.com"'
+
+        # Guide mode never executes hybrid open commands.
+        sg = FakeSession(mode="guide")
+        bg = SimpleNamespace(full_duplex=False, send_text=AsyncMock(), send_tool_result=AsyncMock())
+        ag = LiveAgent(sg, bg, None, None)
+        await ag._on_event(LiveEvent("transcript_in", text="open Gmail", final=True))
+        await asyncio.gather(*list(ag.tasks))
+        assert sg.calls == []
+
+    asyncio.run(run())
+
+
+def test_v030_gemini_empty_finished_transcription_emits_final():
+    from freefall.live.gemini import GeminiLiveBackend
+    from freefall.providers.base import ProviderError
+
+    class Stub:
+        def __init__(self, msgs):
+            self.msgs = list(msgs)
+
+        async def recv_message(self):
+            if not self.msgs:
+                raise ProviderError("closed")
+            return self.msgs.pop(0)
+
+    b = GeminiLiveBackend(api_key="k")
+    b.session = Stub(
+        [
+            {"serverContent": {"inputTranscription": {"text": "open Gmail"}}},
+            {"serverContent": {"inputTranscription": {"finished": True}}},
+        ]
+    )
+
+    async def run():
+        return [e async for e in b.events() if e.kind == "transcript_in"]
+
+    evs = asyncio.run(run())
+    assert [(e.text, e.final) for e in evs] == [("open Gmail", False), ("", True)]
+
+
+def test_v030_wiresink_routes_urls_to_last_opened_browser(monkeypatch):
+    from freefall.server.dispatch import WireSink, macos_open_url_in_browser
+    from freefall.types import Frame
+
+    opened = []
+
+    def fake_opener(browser, url, background=False):
+        opened.append((browser, url, background))
+        return True, None
+
+    # Allowlist and scheme guards refuse bad values without spawning subprocess.
+    assert macos_open_url_in_browser("NotABrowser", "https://example.com") == (False, "open_failed")
+    assert macos_open_url_in_browser("Google Chrome", "file:///etc/passwd") == (False, "open_invalid_url")
+    assert macos_open_url_in_browser("Google Chrome", "javascript:alert(1)") == (False, "open_invalid_url")
+
+    async def run():
+        async with client("drive") as (ws, s):
+            s.browser_opener = fake_opener
+            s.target_app = None
+            s.platform = "macos"
+            sink = WireSink(s)
+            frame = Frame(b"", 1280, 800, s.clock.now(), seq=1)
+
+            async def auto_ack_open():
+                c = (await until(ws, "computer.commands"))["cmds"][0]
+                assert c["line"] == 'open "Google Chrome"'
+                await ack(ws, c)
+
+            t = asyncio.create_task(auto_ack_open())
+            s.cmd_id = "c_1"
+            res1 = await sink.execute(parse_line('open "Google Chrome"'), frame)
+            await t
+            assert res1.error is None
+            assert s.last_opened_browser == "Google Chrome"
+
+            # Next HTTPS URL routes to Google Chrome directly via browser_opener.
+            s.cmd_id = "c_2"
+            res2 = await sink.execute(parse_line('open "https://www.youtube.com/results?search_query=best+music"'), frame)
+            assert res2.error is None
+            assert opened == [
+                ("Google Chrome", "https://www.youtube.com/results?search_query=best+music", False)
+            ]
+
+            # Background mode passes background=True.
+            s.mode = "background"
+            s.cmd_id = "c_3"
+            res3 = await sink.execute(parse_line('open "https://chatgpt.com/?q=top+5+laptops"'), frame)
+            assert res3.error is None
+            assert opened[-1] == ("Google Chrome", "https://chatgpt.com/?q=top+5+laptops", True)
+
+            # target_app set or dry-run never bypasses client via browser_opener.
+            s.target_app = "Safari"
+            s.cmd_id = "c_4"
+
+            async def auto_ack_safari():
+                c = (await until(ws, "computer.commands"))["cmds"][0]
+                await ack(ws, c)
+
+            t2 = asyncio.create_task(auto_ack_safari())
+            await sink.execute(parse_line('open "https://www.google.com"'), frame)
+            await t2
+            assert len(opened) == 2
 
     asyncio.run(run())

@@ -152,8 +152,11 @@ class GeminiLiveBackend:
             sc = msg.get("serverContent")
             if isinstance(sc, dict):
                 tx = sc.get("inputTranscription")
-                if isinstance(tx, dict) and tx.get("text"):
-                    yield LiveEvent("transcript_in", text=tx["text"], final=bool(tx.get("finished")))
+                if isinstance(tx, dict):
+                    tx_text = tx.get("text") or ""
+                    finished = bool(tx.get("finished"))
+                    if tx_text or finished:
+                        yield LiveEvent("transcript_in", text=tx_text, final=finished)
                 # Text riding on the interrupted message is the tail of the
                 # reply just cut off. LiveAgent clears its reply on
                 # "interrupted", so yielding that tail after it would open the
