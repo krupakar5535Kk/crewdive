@@ -14,17 +14,22 @@
 
 ## Why CrewDive?
 
-Most desktop agents stall on everyday actions because they run a slow screenshot → vision-LLM → click loop for everything — launching apps, clicking labeled buttons, dictating text, or changing volume.
+Most desktop voice agents run into one of two walls: either they live inside closed, paid ecosystems, or open-source screen agents stall because every simple instruction triggers a multi-second screenshot → vision-LLM → click loop.
 
-CrewDive pairs a **general-purpose hybrid Mac router** with **Gemini Live voice** and a **safety-gated execution layer**, so fast deterministic actions take milliseconds while open-ended visual tasks fall back cleanly to cloud vision:
+**CrewDive** is an open-source, voice-first macOS desktop agent designed as a practical alternative to OpenAI Skydive. Speak naturally — open apps, dictate text, click visible controls, run shortcuts, adjust system controls, or delegate multi-step tasks across your screen — and CrewDive picks the fastest safe execution path instead of sending every action through slow pixel-hunting.
 
-- **Any installed macOS app:** Dynamically discovers `.app` bundles across `/Applications`, `/System/Applications`, `/System/Applications/Utilities`, and `~/Applications` (cached with TTL + mtime checks) to launch or switch apps safely via argv arrays — never `shell=True`.
-- **Dictation, typing & shortcuts anywhere:** Verbatim dictation (`dictate` / `enter text`) and safe `type` preserve exact casing, punctuation, and wording; typed payloads are redacted from logs (`chars=<n>` only). Includes standard editing, window, tab, and navigation shortcuts.
-- **Fast Accessibility clicking (`ax_click`):** Resolves unique, high-confidence, non-sensitive UI labels via macOS Accessibility (`ax.query`) before falling back to multi-turn vision — cutting typical button/input clicks from **~12 s** to **<200 ms**.
-- **System, media & browser control:** Allowlisted volume/media controls (strict `0..100` bounds), browser-targeted HTTPS navigation (`WireSink` keeps links in the browser you opened rather than hijacking Safari), and compound web-search routing.
-- **Cloud vision fallback & anti-truncation delegation:** Ambiguous or multi-step visual workflows delegate verbatim to `gemini:gemini-3.1-flash-lite` / `gemini-live:gemini-live-1` (opt-in `gemini-duplex:gemini-live-duplex-1`).
-- **SafetyGate, password masking & voice confirmations:** Keeps `Dry-run`, `Background`, `Drive`, and `Guide` modes, password-field frame masking, destructive-action confirmations, and hands-free voice `"yes"` / `"no"` resolution for active prompts.
-- **Intel Mac (`x86_64`) source build:** Verified on a 2019 MacBook Pro (`i7-9750H`, 16 GB RAM, `macOS 26.6.2`, Build `25G83`).
+### How It Works in Practice
+
+- **Whole-Mac App & Window Control:** Launches and switches installed macOS apps directly across `/Applications`, `/System/Applications`, `/System/Applications/Utilities`, and `~/Applications` (cached with TTL + mtime checks) without hunting for Dock icons or stalling in vision loops.
+- **Fast Accessibility Clicking (`ax_click`):** Matches unique, non-sensitive UI controls via the macOS Accessibility tree (`ax.query`) first, reserving cloud vision for ambiguous or multi-step visual tasks.
+- **Voice Typing, Shortcuts & System Control:** Dictates text verbatim into focused inputs (redacting typed payloads from logs), triggers everyday macOS keyboard macros, and handles allowlisted volume/media commands (`shell=False`, strict `0..100` bounds).
+- **Live Voice + Cloud Vision Fallback:** Pairs Gemini Live (`gemini-live:gemini-live-1`, with opt-in `gemini-duplex:gemini-live-duplex-1`) with a fast cloud vision planner (`gemini:gemini-3.1-flash-lite`) for complex visual instructions, keeping full multi-step requests intact instead of truncating them.
+- **Safety-First by Design:** Keeps `SafetyGate`, password-field masking, voice confirmations (`"yes"` / `"no"`) for active pending prompts, and explicit operating modes (**Dry-run**, **Background**, **Drive**, and **Guide**) active across workflows.
+
+### Built for Speed, Tested Transparently
+
+- Verified on a 2019 Intel MacBook Pro (`x86_64`, `i7-9750H`, 16 GB RAM, `macOS 26.6.2`, Build `25G83`): in local control-socket tests, direct app launch (`Open Notes`) completed in **175 ms** (`98 ms` Brain) and Accessibility clicking (`ax_click`) completed in **194 ms** (`80 ms` Brain) compared with **12,061 ms** for the multi-turn vision loop.
+- **Current status:** Control-socket automation and the 14-file pytest suite (**516 passed**) are verified. End-to-end live-microphone benchmarking, `VoicePlayer` audio jitter pre-buffering (a Swift change in `LiveSupport.swift`), and optional visible agent-cursor polish in **Drive** mode are next on the roadmap.
 
 ## Architecture
 
