@@ -18,6 +18,7 @@ KNOWN_SITES: dict[str, str] = {
     "google": "https://www.google.com",
     "gmail": "https://mail.google.com",
     "chatgpt": "https://chatgpt.com",
+    "claude": "https://claude.ai/",
 }
 
 

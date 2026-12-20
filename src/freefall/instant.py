@@ -69,10 +69,10 @@ _MAC_APP_ALIASES = {
     "chatgpt": "ChatGPT",
 }
 _BROWSER_ALT = r"(?:chrome|google chrome|safari|brave|brave browser|edge|microsoft edge|firefox|arc)"
-_SITE_ALT = r"(?:youtube|google|gmail|chatgpt)"
+_SITE_ALT = r"(?:youtube|google|gmail|chatgpt|claude)"
 _OPT_ART = r"(?:(?:the|a|an)\s+)?"
 _SEARCH_VERB = r"(?:search(?:\s+for)?|ask|find|play|look\s+up)"
-_NON_QUERY_TRAILING = re.compile(r"\s(?:for me|right now|quickly|bro)$", re.I)
+_NON_QUERY_TRAILING = re.compile(r"\s(?:for me|right now|quickly|once|bro)$", re.I)
 _TENGLISH_OPEN = re.compile(r"^(?:the |my )?([^ ]+(?: [^ ]+){0,3}) open (?:chey|cheyyi|cheyi|cheyandi)$", re.I)
 _IN_BROWSER_OPEN = re.compile(
     rf"^(?:in|on|using)\s+{_OPT_ART}({_BROWSER_ALT})[,]?\s+open\s+{_OPT_ART}(.+)$",
@@ -406,7 +406,44 @@ def _match_browser_or_site_open(s: str, platform: str | None) -> Intent | None:
     # Single known web sites (keep bare "open YouTube" literal to preserve v0.3.0 app-refusal contract).
     if m := re.fullmatch(rf"open\s+{_OPT_ART}(google|gmail|chatgpt)", s_non_query, re.I):
         return Intent("open", targets=(KNOWN_SITES[m.group(1).lower()],))
-    # Single known browser with optional conversational trailing filler ("open the Chrome right now").
+    # "open Claude" / "open Claude AI" / "open Claude once": prefer installed Claude.app, else https://claude.ai/.
+    if re.fullmatch(rf"open\s+{_OPT_ART}claude(?:\s+ai)?(?:\s+app)?", s_non_query, re.I):
+        if resolve_platform(platform) == "macos":
+            if installed := resolve_installed_app("Claude"):
+                return Intent("open", text=installed)
+        return Intent("open", targets=(KNOWN_SITES["claude"],))
+    # Safe explicit pure-open chains: "open Notes and open Claude AI" / "open Notes and switch to Antigravity".
+    if re.search(r"\band\s+(?:open|launch|switch\s+to|focus)\b", s, re.I) and not re.search(
+        r"\b(?:copy|paste|type|write|dictate|click|tap|delete|remove|send|search|ask|find|play)\b", s, re.I
+    ):
+        parts = re.split(r"\s+and\s+", s_non_query, flags=re.I)
+        if 2 <= len(parts) <= 4:
+            targets: list[str] = []
+            for part in parts:
+                pm = re.fullmatch(rf"(?:open|launch|switch\s+to|focus)\s+{_OPT_ART}(.+)", part.strip(), re.I)
+                if not pm:
+                    targets = []
+                    break
+                item = re.sub(r"\s+(?:app|application|once|for me|right now|quickly|bro)$", "", pm.group(1).strip(), flags=re.I).strip()
+                if not item or _SHELL_BAD.search(item):
+                    targets = []
+                    break
+                ilow = item.lower()
+                if ilow in {"claude", "claude ai"}:
+                    if resolve_platform(platform) == "macos" and (installed := resolve_installed_app("Claude")):
+                        targets.append(installed)
+                    else:
+                        targets.append(KNOWN_SITES["claude"])
+                elif ilow in KNOWN_SITES:
+                    targets.append(KNOWN_SITES[ilow])
+                elif resolve_platform(platform) == "macos" and (installed := resolve_installed_app(item)):
+                    targets.append(installed)
+                else:
+                    targets = []
+                    break
+            if targets:
+                return Intent("open", targets=tuple(targets))
+    # Single known browser with optional conversational trailing filler ("open the Chrome right now", "open Safari once").
     if m := re.fullmatch(rf"open\s+{_OPT_ART}({_BROWSER_ALT})", s_non_query, re.I):
         return Intent("open", text=_resolve_app_target(m.group(1).strip(), platform))
     return None
@@ -569,6 +606,7 @@ def match(
         name = re.sub(r"^(the|my)\s+", "", rest, flags=re.I).strip()
         name = re.sub(r"\s(app|application)$", "", name, flags=re.I).strip()
         name = re.sub(r"\sfolder$", "", name, flags=re.I).strip()
+        name = re.sub(r"\s(once|right now|quickly|bro)$", "", name, flags=re.I).strip()
         if (
             not name
             or len(name) > MAX_OPEN_CHARS

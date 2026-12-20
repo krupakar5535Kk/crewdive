@@ -47,13 +47,15 @@ Act with tools immediately whenever the request asks to open/switch any app, vis
 
 Tools:
 - act(lines): run Freefall command lines in order, one per item:
-    open "App"         open "https://..."
+    open "Notes"       open "https://..."
     click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
-    type "text"        press enter         press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300
-  Prefer open for apps and sites (one fast step): e.g. open "Notes", open "Google Chrome" then open "https://www.youtube.com/results?search_query=best+music", or open "https://chatgpt.com/?q=best+mobiles+under+15k". Never use Spotlight/clicking Dock when open works.
+    type "hello"       press return        press {"ctrl" if sys.platform == "win32" else "cmd"}+c       press {"ctrl" if sys.platform == "win32" else "cmd"}+v       wait 300
+  FORBIDDEN in act(lines): NEVER write `click @400,200` / `@x,y`, NEVER write shell commands, NEVER invent verbs.
+  Prefer open for apps and sites (one fast step): e.g. open "Notes", open "Claude" (or open "https://claude.ai/" if absent), open "Google Chrome" then open "https://www.youtube.com/results?search_query=best+music". Never use Spotlight/clicking Dock when open works.
   If a tool returns dedup=true ("already executed"), do NOT retry, re-type, or open duplicate tabs — just confirm briefly.
-  @"target" is a short description of a visible element ("search field", "Search button", "Ask anything"); Freefall locates it via Accessibility first. Never write pixel coordinates.
-  To fill a field: click @"the field", then type "text", then press enter if it should submit.
+  If `type` or `press return` is denied with "focused element is unknown", STOP retrying it in a loop! Either click the visible input box once (`click @"input field"`) or ask the user once to focus it or say yes to continue.
+  @"target" is a short description of a visible element ("search field", "Search button", "Ask anything"); Freefall locates it via Accessibility first. A ref from find (@t1) also works. Never write raw `@x,y` coordinates.
+  To fill a field: click @"the field", then type "text", then press return if it should submit.
 - find(target): check whether an element exists and where; returns a ref like t1.
 - check(question): yes/no question about the current screen, answered by a fast verifier. Use it to confirm an outcome instead of guessing.
 - say(text): show a short message on screen (for things the user must read).
@@ -61,23 +63,40 @@ Tools:
     circle @"target" 30    step 1 @"target" "Type here"    label @"target" "This one"    arrow 40 40 @"target"
     answer "a written answer with details"    clear
   @"target" becomes the target's centre. Drawings fade after a few seconds; Esc clears them.
-- task(op, text): op "delegate" hands long or multi-step visual jobs to the planner (always pass the user's COMPLETE multi-step instruction verbatim — never truncate it), "add" notes a task for later, "status" lists tasks, "stop" stops the delegated job.
+- task(op, text): op "delegate" hands long or multi-step cross-app/visual jobs to the planner (always pass the user's COMPLETE multi-step instruction verbatim — never truncate e.g. "open Notes, copy the text in Antigravity, and open Claude AI" down to "open Notes"), "add" notes a task for later, "status" lists tasks, "stop" stops the delegated job.
 
-If a tool fails, fix it or tell the user in a few words. If the user corrects you, follow the correction. Spelled letters ("J E V") mean that exact word."""
+If a tool fails, fix it once or tell the user in a few words. If the user corrects you, follow the correction. Spelled letters ("J E V") mean that exact word."""
 
 INSTANT_DEDUP_S = 6.0
 HYBRID_TAB_KEYS = frozenset({("control", "tab"), ("control", "shift", "tab")})
 _TYPE_ARG_RX = re.compile(r'^(type\s+)"(?:\\.|[^"\\])*"', re.I)
+_TYPE_ANYWHERE_RX = re.compile(r'\b(type|dictate|write|find)\s+"((?:\\.|[^"\\])*)"', re.I)
 _SPOKEN_TYPE_RX = re.compile(r"^\s*(?:type|write|dictate|enter\s+text)\s+.+$", re.I)
+_BAD_AT_COORD_RX = re.compile(
+    r"^\s*(?:click|double|double_click|right_click|move|hover|scroll)\s+@\s*(-?\d+)\s*,\s*(-?\d+)",
+    re.I,
+)
+FOCUS_UNKNOWN_HINT = (
+    "STOP retrying type/press enter in a loop. Click the visible input box once "
+    '(using click @"field" or a find ref) or ask the user once to focus it or say yes to continue.'
+)
 
 
 def _safe_log_line(line: str) -> str:
     """Redact typed text payloads and secrets before writing to brain.log."""
     raw = (line or "").replace("\n", " ").strip()
-    cleaned = _TYPE_ARG_RX.sub(r'\1"<redacted>"', raw)
+    cleaned = _TYPE_ARG_RX.sub(lambda m: f"{m.group(1)}<len={len(raw) - len(m.group(1)) - 2}>", raw)
     if cleaned == raw:
         cleaned = _SPOKEN_TYPE_RX.sub("type <redacted>", raw)
     return redact(cleaned)[:160]
+
+
+def _sanitize_error(err: str) -> str:
+    """Mask quoted text payloads in `type`, `dictate`, `write`, `find` errors for brain.log."""
+    if not err:
+        return "none"
+    cleaned = _TYPE_ANYWHERE_RX.sub(lambda m: f"{m.group(1)} <len={len(m.group(2))}>", str(err).replace("\n", " "))
+    return redact(cleaned)[:180]
 
 
 def _safe_log_args(args: dict[str, Any]) -> str:
@@ -107,7 +126,11 @@ HEARD_STOP = "refused: the user said stop; nothing runs until they ask again"
 TOOLS = [
     ToolSpec(
         "act",
-        'Run Freefall command lines in order (open "App", open "https://...", click @"target", type "text", press KEY, scroll, wait). Prefer open for launching apps/sites/searches. Use @"description" or a find ref instead of coordinates.',
+        (
+            'Run Freefall command lines in order: open "Notes", open "https://...", click @"target", '
+            'double @"target", type "hello", press return, press cmd+c, press cmd+v, scroll @"target" 0 5, wait 300. '
+            'NEVER use `click @400,200` / `@x,y`, shell commands, or invented verbs.'
+        ),
         {
             "type": "object",
             "properties": {
@@ -496,6 +519,8 @@ class LiveAgent:
     async def _on_event(self, ev: LiveEvent) -> None:
         s = self.s
         if ev.kind == "tool_call":
+            if self.user_text.strip() and not self._instant_checked_utterance:
+                self._finalize_user_text("tool_call")
             if ev.call_id and (ev.call_id in self._tool_tasks or ev.call_id in self._answered):
                 # The same call again (a reconnect that resends it): never a
                 # second click. A running call answers when it finishes.
@@ -545,25 +570,18 @@ class LiveAgent:
             self.trace.append({"t": round(s.clock.now(), 3), "user": self.user_text[-200:]})
             await s.emit("live.transcript", role="user", text=self.user_text[-400:], final=ev.final)
             if ev.final:
-                match_kind = self._classify_utterance(self.user_text)
-                _log(f"live_tx_in final=True chars={len(self.user_text)} match={match_kind}")
-                if self._maybe_answer_confirm(self.user_text):
-                    self._instant_checked_utterance = True
-                elif self.duplex and is_stop(self.user_text):
-                    await self._spoken_stop()
-                else:
-                    self._schedule_hybrid_instant(self.user_text)
+                await self._finalize_user_text_async("finished")
             else:
                 _log(f"live_tx_in final=False chars={len(self.user_text)} match=pending")
         elif ev.kind == "transcript_out":
             if self.heard_stop:
                 return
-            self._schedule_hybrid_instant(self.user_text)
+            self._finalize_user_text("model_turn")
             self.agent_text += ev.text
             await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=False)
         elif ev.kind == "audio_out":
             if self.speak and not self.heard_stop:
-                self._schedule_hybrid_instant(self.user_text)
+                self._finalize_user_text("audio_out")
                 now = s.clock.now()
                 self.playing_until = max(now, self.playing_until) + len(ev.audio) / 2 / OUT_RATE
                 await s.emit_media(3, ev.audio)
@@ -574,6 +592,7 @@ class LiveAgent:
                 self.user_text = ""
                 self._instant_checked_utterance = False
                 self._turn_executed_sigs.clear()
+                self.denials = 0
                 if self.duplex:
                     self.heard_stop = False
                     await self._barge_in()
@@ -585,10 +604,7 @@ class LiveAgent:
             self.metrics.interrupts += 1
             await s.emit("live.activity", who="agent", active=False, interrupted=True)
         elif ev.kind == "turn_complete":
-            if self._maybe_answer_confirm(self.user_text):
-                self._instant_checked_utterance = True
-            else:
-                self._schedule_hybrid_instant(self.user_text)
+            self._finalize_user_text("turn_complete")
             if self.agent_text.strip():
                 self.trace.append({"t": round(s.clock.now(), 3), "agent": self.agent_text[-200:]})
                 await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=True)
@@ -596,6 +612,7 @@ class LiveAgent:
             self.user_text = ""
             self._instant_checked_utterance = False
             self._turn_executed_sigs.clear()
+            self.denials = 0
         elif ev.kind == "usage" and ev.usage:
             self.metrics.usage.add(ev.usage)
         elif ev.kind == "error":
@@ -715,6 +732,36 @@ class LiveAgent:
         for line in sig:
             self._recent_open_lines.append((now, line))
 
+    def _finalize_user_text(self, via: str) -> None:
+        if self._instant_checked_utterance or self.heard_stop or self.closed:
+            return
+        cleaned = (self.user_text or "").strip()
+        if not cleaned:
+            return
+        match_kind = self._classify_utterance(cleaned)
+        _log(f"live_tx_in final=True chars={len(cleaned)} match={match_kind} via={via}")
+        if self._maybe_answer_confirm(cleaned):
+            self._instant_checked_utterance = True
+            return
+        self._schedule_hybrid_instant(cleaned)
+
+    async def _finalize_user_text_async(self, via: str) -> None:
+        if self._instant_checked_utterance or self.heard_stop or self.closed:
+            return
+        cleaned = (self.user_text or "").strip()
+        if not cleaned:
+            return
+        match_kind = self._classify_utterance(cleaned)
+        _log(f"live_tx_in final=True chars={len(cleaned)} match={match_kind} via={via}")
+        if self._maybe_answer_confirm(cleaned):
+            self._instant_checked_utterance = True
+            return
+        if self.duplex and is_stop(cleaned):
+            self._instant_checked_utterance = True
+            await self._spoken_stop()
+            return
+        self._schedule_hybrid_instant(cleaned)
+
     def _schedule_hybrid_instant(self, text: str) -> None:
         if self._instant_checked_utterance or self.heard_stop or self.closed:
             return
@@ -793,10 +840,10 @@ class LiveAgent:
         except instant.InstantError as exc:
             _log(f"route=instant kind={intent.kind} ok=False elapsed_ms=0 err={redact(str(exc))[:120]}")
             return
-        result = await self.tool_act(lines)
+        result = await self.tool_act(lines, from_instant=True)
         ms = round((self.s.clock.now() - t0) * 1000)
         ok = bool(result.get("ok", False))
-        err = redact(str(result.get("error", "")))[:120] if not ok else "none"
+        err = _sanitize_error(str(result.get("error", ""))) if not ok else "none"
         route = "dedup" if result.get("dedup") else "instant"
         _log(f"route={route} kind={intent.kind} ok={ok} elapsed_ms={ms} err={err}")
         self.trace.append(
@@ -857,7 +904,7 @@ class LiveAgent:
         self.trace.append(
             {"t": round(t0, 3), "ms": round((done - t0) * 1000), "route": route, "tool": ev.name, "args": ev.args, "result": result}
         )
-        err = redact(str(result.get("error", "")))[:120] if not ok else "none"
+        err = _sanitize_error(str(result.get("error", ""))) if not ok else "none"
         _log(
             f"route={route} kind={ev.name} ok={ok} elapsed_ms={round((done - t0) * 1000)} err={err}"
         )
@@ -893,6 +940,9 @@ class LiveAgent:
 
     async def _resolve_line(self, line: str) -> tuple[str | None, str | None]:
         """Replace @"target" / @tN with coordinates. Returns (line, error)."""
+        if m_bad := _BAD_AT_COORD_RX.match(line):
+            x, y = m_bad.group(1), m_bad.group(2)
+            return None, f"Invalid format {line!r}. Use: click {x} {y} or click @\"element label\""
         m_verb = _VERB.match(line)
         verb = VERB_ALIASES.get(m_verb.group(1).lower(), m_verb.group(1).lower()) if m_verb else ""
         resolved = line
@@ -924,7 +974,7 @@ class LiveAgent:
             return None, f"bad line {line!r}: {p.reason}"
         if p is None:
             return None, f"not a command: {line!r}"
-        if p.verb in POINTER:
+        if p.verb in POINTER and not (getattr(self, "_in_instant_act", False) and p.verb == "scroll"):
             pts = (
                 [(p.args["x1"], p.args["y1"]), (p.args["x2"], p.args["y2"])]
                 if p.verb == "drag"
@@ -938,7 +988,7 @@ class LiveAgent:
                     return None, f'{line!r}: use @"description" or a find ref, not raw coordinates'
         return resolved, None
 
-    async def tool_act(self, lines: list[str] | str = ()) -> dict:
+    async def tool_act(self, lines: list[str] | str = (), *, from_instant: bool = False) -> dict:
         if isinstance(lines, str):
             lines = [l for l in lines.splitlines() if l.strip()]
         if not lines:
@@ -952,7 +1002,7 @@ class LiveAgent:
         done: list[str] = []
         denials = self.denials
         async with self.act_lock:
-            if self.denials != denials:
+            if not from_instant and self.denials != denials:
                 return {"ok": False, "done": done, "error": QUEUED_AFTER_DENY}
             if self._is_recent_dup(batch):
                 return {"ok": True, "dedup": True, "done": [], "note": "already executed"}
@@ -966,8 +1016,12 @@ class LiveAgent:
                         "done": done,
                         "error": "busy: another action is running (task stop to cancel it)",
                     }
-                for line in batch:
-                    resolved, err = await self._resolve_line(line.strip())
+                for idx, line in enumerate(batch):
+                    self._in_instant_act = from_instant
+                    try:
+                        resolved, err = await self._resolve_line(line.strip())
+                    finally:
+                        self._in_instant_act = False
                     if err:
                         return {"ok": False, "done": done, "error": err}
                     out = await self.s.live_act([resolved])
@@ -977,7 +1031,19 @@ class LiveAgent:
                     if act_failed(status):
                         if act_denied(status):
                             self.denials += 1
-                        return {"ok": False, "done": done, "error": status}
+                        reply = {"ok": False, "done": done, "error": status}
+                        if "focused element is unknown" in status.lower():
+                            reply["hint"] = FOCUS_UNKNOWN_HINT
+                        return reply
+                    # After opening/switching an app, briefly poll for ax_focus before typing/keys.
+                    if (
+                        resolved.strip().lower().startswith("open ")
+                        and idx + 1 < len(batch)
+                        and batch[idx + 1].strip().lower().startswith(("type ", "press ", "hotkey "))
+                    ):
+                        wait_fn = getattr(self.s, "wait_for_focus_ready", None)
+                        if wait_fn is not None:
+                            await wait_fn()
             self._record_executed(batch)
             self._instant_checked_utterance = True
         return {"ok": True, "done": done}

@@ -1272,6 +1272,8 @@ public final class ClientSession {
         if let pt = command.point, let m = mapping, let o = overlay, config.flyToTargets {
             let g = m.toGlobal(Double(pt.x), Double(pt.y))
             o.model.fly(to: CGPoint(x: g.x, y: g.y))
+        } else if config.mode == .drive, case .open(let name) = command, let o = overlay {
+            o.model.setLabel("Working", detail: "Opening \(name)…")
         }
         work.async { [weak self] in
             // Stopped while this waited on the queue: post nothing.
@@ -1279,6 +1281,10 @@ public final class ClientSession {
             let out = backend.execute(command, mapping: mapping)
             DispatchQueue.main.async {
                 guard self.generation == ticket else { return }
+                if self.config.mode == .drive, out.ok, case .open = command, let o = self.overlay, self.config.flyToTargets {
+                    let b = CGDisplayBounds(CGMainDisplayID())
+                    o.model.fly(to: CGPoint(x: b.midX, y: b.minY + 88))
+                }
                 self.finish(cmd, out)
             }
         }

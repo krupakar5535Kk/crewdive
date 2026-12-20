@@ -741,10 +741,12 @@ def test_v030_screen_dependent_and_injection_queries_return_none(text):
 def test_v030_live_prompt_includes_open_and_no_truncation():
     from freefall.live.agent import LIVE_PROMPT, TOOLS
 
-    assert 'open "App"' in LIVE_PROMPT
+    assert 'open "Notes"' in LIVE_PROMPT
     assert "COMPLETE multi-step instruction" in LIVE_PROMPT
     assert "NEVER answer verbally" in LIVE_PROMPT
     assert "dedup=true" in LIVE_PROMPT
+    assert "click @400,200" in LIVE_PROMPT
+    assert "FORBIDDEN" in LIVE_PROMPT
     task_tool = next(t for t in TOOLS if t.name == "task")
     assert "COMPLETE multi-step instruction" in task_tool.description
 
@@ -775,7 +777,7 @@ def test_v030_live_hybrid_transcript_runs_and_dedups():
     from freefall.live.agent import LiveAgent, _safe_log_args, _safe_log_line
     from freefall.live.base import LiveEvent
 
-    assert "<redacted>" in _safe_log_line('type "super-secret-value"')
+    assert "<len=18>" in _safe_log_line('type "super-secret-value"')
     assert "<redacted>" in _safe_log_line("type super-secret-value")
     assert "super-secret-value" not in _safe_log_args({"lines": ['type "super-secret-value"']})
 

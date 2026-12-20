@@ -196,25 +196,76 @@ extension String {
     var nilIfEmpty: String? { isEmpty ? nil : self }
 }
 
-/// Plays the live agent's voice (PCM16 24 kHz mono chunks) as it streams in.
+/// Plays the live agent's voice (PCM16 24 kHz mono chunks) as it streams in,
+/// with a ~100 ms jitter pre-buffer so minor network/CPU jitter doesn't stutter.
 public final class VoicePlayer {
+    public static let prebufferBytes = 4_800  // 100 ms @ 24 kHz, mono Int16LE
     let engine = AVAudioEngine()
     let node = AVAudioPlayerNode()
     let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false)!
     var started = false
+    var primed = false
+    var prebuffer = Data()
+    var flushWork: DispatchWorkItem?
     public var onLevel: ((Double) -> Void)?
 
     public init() {}
 
     public func play(_ pcm: Data) {
+        guard pcm.count >= 2 else { return }
+        if !primed {
+            prebuffer.append(pcm)
+            if prebuffer.count < Self.prebufferBytes {
+                scheduleShortFlush()
+                return
+            }
+            cancelShortFlush()
+            let batch = prebuffer
+            prebuffer.removeAll(keepingCapacity: true)
+            primed = true
+            schedulePCM(batch)
+            return
+        }
+        schedulePCM(pcm)
+    }
+
+    private func scheduleShortFlush() {
+        flushWork?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, !self.primed, !self.prebuffer.isEmpty else { return }
+            let batch = self.prebuffer
+            self.prebuffer.removeAll(keepingCapacity: true)
+            self.primed = true
+            self.schedulePCM(batch)
+        }
+        flushWork = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(120), execute: item)
+    }
+
+    private func cancelShortFlush() {
+        flushWork?.cancel()
+        flushWork = nil
+    }
+
+    private func schedulePCM(_ pcm: Data) {
         let n = pcm.count / 2
         guard n > 0, let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(n)) else { return }
         buf.frameLength = AVAudioFrameCount(n)
-        var samples = [Int16](repeating: 0, count: n)
-        _ = samples.withUnsafeMutableBytes { pcm.copyBytes(to: $0) }
         let dst = buf.floatChannelData![0]
-        for i in 0..<n { dst[i] = Float(Int16(littleEndian: samples[i])) / 32768 }
-        onLevel?(AudioLevel.level(samples))
+        var sumSq = 0.0
+        pcm.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            for i in 0..<n {
+                let lo = UInt16(base[i * 2])
+                let hi = UInt16(base[i * 2 + 1]) << 8
+                let sample = Float(Int16(bitPattern: lo | hi)) / 32768.0
+                dst[i] = sample
+                sumSq += Double(sample) * Double(sample)
+            }
+        }
+        let rms = (sumSq / Double(n)).squareRoot()
+        let level = rms > 0 ? min(1, max(0, (20 * log10(rms) + 50) / 50)) : 0
+        onLevel?(level)
         if !started {
             engine.attach(node)
             engine.connect(node, to: engine.mainMixerNode, format: format)
@@ -225,14 +276,20 @@ public final class VoicePlayer {
         node.scheduleBuffer(buf)
     }
 
-    /// Barge-in: drop whatever is still queued.
+    /// Barge-in / stop / mute: drop pre-buffer and queued audio immediately.
     public func flush() {
+        cancelShortFlush()
+        prebuffer.removeAll(keepingCapacity: true)
+        primed = false
         guard started else { return }
         node.stop()
         node.play()
     }
 
     public func stop() {
+        cancelShortFlush()
+        prebuffer.removeAll(keepingCapacity: true)
+        primed = false
         guard started else { return }
         node.stop()
         engine.stop()

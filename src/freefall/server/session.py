@@ -1734,6 +1734,15 @@ class Session:
         finally:
             self.acting, self.acting_owner = False, None
 
+    async def wait_for_focus_ready(self, max_wait_s: float = 0.45, poll_s: float = 0.075) -> bool:
+        """Tight bounded poll for `ax_focus` after an app open/switch (no flat multi-second sleep)."""
+        deadline = time.monotonic() + max_wait_s
+        while time.monotonic() < deadline:
+            if isinstance(self.state.get("ax_focus"), dict):
+                return True
+            await asyncio.sleep(poll_s)
+        return isinstance(self.state.get("ax_focus"), dict)
+
     async def live_act(self, lines):
         """Live tool `act`: the same path as MCP act (safety gate, modes).
 

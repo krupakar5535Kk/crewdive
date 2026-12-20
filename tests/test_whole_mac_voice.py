@@ -200,7 +200,7 @@ def test_voice_confirm_and_live_agent_stderr_redaction(capsys):
     assert parse_voice_confirm("Cancel!") is False
     assert parse_voice_confirm("maybe later") is None
 
-    assert "<redacted>" in _safe_log_line('type "top-secret-phrase"')
+    assert "<len=17>" in _safe_log_line('type "top-secret-phrase"')
     assert "<redacted>" in _safe_log_line("dictate top-secret-phrase")
     assert "top-secret-phrase" not in _safe_log_args({"lines": ['type "top-secret-phrase"']})
 
@@ -312,3 +312,103 @@ def test_voice_confirm_and_live_agent_stderr_redaction(capsys):
     assert "route=system kind=volume_set ok=True" in captured.err
     assert "my-secret-dictation" not in captured.err
     assert "my-secret-dictation" not in captured.out
+
+
+def test_step3_live_turn_finalization_denial_latch_syntax_and_log_masking(capsys):
+    from freefall.live.agent import FOCUS_UNKNOWN_HINT, LIVE_PROMPT, _sanitize_error
+    from freefall.open_links import KNOWN_SITES
+
+    # Error sanitizer masks raw typed text everywhere.
+    masked = _sanitize_error('type "private user text" (denied: the focused element is unknown (not confirmed))')
+    assert "private user text" not in masked
+    assert "<len=17>" in masked
+    assert "focused element is unknown" in masked
+
+    assert KNOWN_SITES["claude"] == "https://claude.ai/"
+    assert "open Notes, copy the text in Antigravity, and open Claude AI" in LIVE_PROMPT
+
+    class Clock:
+        def __init__(self):
+            self.t = 100.0
+
+        def now(self):
+            return self.t
+
+    class FakeSession:
+        def __init__(self):
+            self.clock = Clock()
+            self.mode = "drive"
+            self.platform = "macos"
+            self.state = {"frontmost_app": "Notes"}
+            self.target_app = None
+            self.last_scroll = None
+            self.calls = []
+            self.deny_next = False
+            self.ring = SimpleNamespace(newest=lambda: SimpleNamespace(width=1280, height=800))
+
+        @contextmanager
+        def live_turn(self):
+            yield True
+
+        async def live_act(self, lines):
+            self.calls.extend(lines)
+            if self.deny_next:
+                self.deny_next = False
+                return [f"{lines[0]} (denied: the focused element is unknown (not confirmed))"]
+            return [f"{line} (ok)" for line in lines]
+
+        async def emit(self, kind, **data):
+            pass
+
+    async def run():
+        s = FakeSession()
+        backend = SimpleNamespace(full_duplex=False, send_text=AsyncMock(), send_tool_result=AsyncMock())
+        agent = LiveAgent(s, backend, None, None)
+
+        # 1. Malformed click @400,200 returns immediate corrective hint.
+        bad = await agent.tool_act(["click @400,200"])
+        assert bad["ok"] is False
+        assert "Use: click 400 200" in bad["error"]
+
+        # 2. Buffered chunks without finished=True flush ONCE on turn_complete / tool_call / model_turn.
+        await agent._on_event(LiveEvent("transcript_in", text="scroll ", final=False))
+        await agent._on_event(LiveEvent("transcript_in", text="down", final=False))
+        await asyncio.gather(*list(agent.tasks))
+        assert s.calls == []
+        await agent._on_event(LiveEvent("transcript_out", text="Scrolling."))
+        await agent._on_event(LiveEvent("turn_complete"))
+        await asyncio.gather(*list(agent.tasks))
+        assert s.calls == ["scroll 640 400 0 360"]
+
+        # 3. Unknown-focus denial returns non-retry hint, and DOES NOT poison next-turn instant press!
+        s.deny_next = True
+        denied = await agent.tool_act(['type "sensitive phrase"'])
+        assert denied["ok"] is False and denied.get("hint") == FOCUS_UNKNOWN_HINT
+        await agent._on_event(LiveEvent("activity", active=True))
+        assert agent.denials == 0
+        await agent._on_event(LiveEvent("transcript_in", text="press return", final=False))
+        await agent._on_event(LiveEvent("transcript_out", text="Done."))
+        await asyncio.gather(*list(agent.tasks))
+        assert s.calls[-1] == "press return"
+
+        # 4. Trailing "once" on non-query opens is stripped; "open Claude AI" prefers Claude.app if installed.
+        assert instant.match("open Safari once", platform="macos") == instant.Intent("open", text="Safari")
+        assert instant.match("open Notes, copy the text in Antigravity, and open Claude AI", platform="macos") is None
+        claude_intent = instant.match("open Claude AI", platform="macos")
+        assert claude_intent is not None and claude_intent.kind == "open"
+        # Pure open chain stays intact and never truncates.
+        chain = instant.match("open Notes and open Chrome", platform="macos")
+        assert chain is not None and chain.targets == ("Notes", "Google Chrome")
+
+        # 5. Tool call event finalizes buffered user_text once (via=tool_call).
+        await agent._on_event(LiveEvent("turn_complete"))
+        await agent._on_event(LiveEvent("transcript_in", text="volume up", final=False))
+        s.system_runner = lambda action, value: (True, None)
+        await agent._on_event(LiveEvent("tool_call", call_id="c1", name="say", args={"text": "ok"}))
+        await asyncio.gather(*list(agent.tasks))
+
+    asyncio.run(run())
+    captured = capsys.readouterr()
+    assert "via=model_turn" in captured.err
+    assert "via=tool_call" in captured.err
+    assert "sensitive phrase" not in captured.err
