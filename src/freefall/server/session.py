@@ -278,7 +278,9 @@ class Session:
         self.serial = 0
         self.sent_cmd_id = None  # the last cmd_id sent in computer.commands (dispatch.py)
         self.browser_opener = None  # injected by serve() on macOS so explicit browser opens keep URLs there
+        self.system_runner = None  # injected by serve() on macOS for allowlisted volume/media controls
         self.last_opened_browser = None
+        self._pending_confirms: list[str] = []
         self.pending = {}
         self.audio = bytearray()
         # Push to talk ran past MAX_TALK_S: the rest is dropped and input.audio.end says so.
@@ -1095,6 +1097,99 @@ class Session:
             envs = self.cfg.key_envs.get(vendor) or [vendor.upper() + "_API_KEY"]
             raise MissingKey(vendor, envs[0], self.platform)
 
+    def register_confirm(self, confirm_id: str) -> None:
+        if confirm_id and confirm_id not in self._pending_confirms:
+            self._pending_confirms.append(confirm_id)
+
+    def clear_confirm(self, confirm_id: str) -> None:
+        if confirm_id in self._pending_confirms:
+            self._pending_confirms.remove(confirm_id)
+
+    def has_pending_confirm(self) -> bool:
+        return bool(self._pending_confirms)
+
+    def answer_pending_confirm(self, approved: bool) -> bool:
+        if not self._pending_confirms:
+            return False
+        key = self._pending_confirms.pop(0)
+        self.resolve(key, bool(approved))
+        log(f"voice_confirm approved={bool(approved)}")
+        return True
+
+    async def try_ax_click(self, text: str, *, mode: str | None = None, decider=None) -> tuple[bool, str | None, int]:
+        """Try resolving `click/tap/press/focus <label>` via fresh AX controls before vision.
+
+        Returns `(handled, error_or_none, elapsed_ms)`. When `handled` is False,
+        the caller should fall through to the cloud planner with the full request.
+        """
+        from ..mac_control import parse_ax_click, select_unique_ax
+
+        label = parse_ax_click(text)
+        active_mode = mode or self.mode
+        if not label or active_mode not in ("drive", "background"):
+            return False, None, 0
+        if "ax.query" not in self.capabilities:
+            return False, None, 0
+        t0 = time.monotonic()
+        try:
+            cands = await asyncio.wait_for(self.ax_query(), timeout=1.2)
+        except Exception:
+            return False, None, round((time.monotonic() - t0) * 1000)
+        if not cands:
+            return False, None, round((time.monotonic() - t0) * 1000)
+        hit = select_unique_ax(label, cands)
+        if hit is None:
+            return False, None, round((time.monotonic() - t0) * 1000)
+        cx, cy, _ = hit
+        line = f"click {cx} {cy}"
+        b = self.brain(decider=decider, model=NoModel())
+        await b.raw([line], stop_on_error=True)
+        ms = round((time.monotonic() - t0) * 1000)
+        failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
+        err = (
+            str(failed[0].extra.get("error") or failed[0].extra.get("verdict") or "denied")[:120]
+            if failed
+            else None
+        )
+        ok = not failed and len(b.timings) >= 1
+        log(f"route=ax_click kind=click ok={ok} elapsed_ms={ms} err={err or 'none'}")
+        return True, err, ms
+
+    def start_ax_click(self, text: str, mode=None, decider=None, user=False):
+        self.mode = mode or self.mode
+        t = self.tasks.add(text, activate=True)
+        if user:
+            self.user_tasks.add(t.id)
+        self.stopped.discard(t.id)
+        self.asked.discard(t.id)
+        self.current = t.id
+        self.job = asyncio.create_task(self.run_ax_click(t, mode, decider))
+        return self.describe(t)
+
+    async def run_ax_click(self, t, mode=None, decider=None):
+        """Try a unique AX click first; on miss/ambiguity run the planner verbatim."""
+        try:
+            handled, err, _ = await self.try_ax_click(t.title, mode=mode, decider=decider)
+            if not handled:
+                b = self.brain(planning=True, decider=decider)
+                await self.plan(b, t)
+                return
+            if err is None:
+                self.tasks.note(f"ax_click: {t.title[:80]} (ok)", t.id)
+            else:
+                self.stopped.add(t.id)
+                self.tasks.note(f"ax_click failed: {err}", t.id)
+                await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {err}"[:300])
+        except asyncio.CancelledError:
+            await self._cancelled_job(t)
+            raise
+        except Exception as exc:
+            await self.task_crashed(t, exc)
+        self.tasks.done(t.id)
+        self.current = None
+        await self.publish_tasks()
+        await self.label("Listening")
+
     async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False):
         """user=True only for tasks the user started in the app (typed, spoken,
         re-activated user task): their origin is "user" and the app may
@@ -1123,6 +1218,13 @@ class Session:
             )
             if intent is not None:
                 return self.start_instant(text, intent, mode, decider, user=user)
+            # Fast Accessibility click path before falling through to multi-turn vision.
+            from ..mac_control import parse_ax_click
+
+            active_mode = mode or self.mode
+            if active_mode in ("drive", "background") and "ax.query" in self.capabilities and parse_ax_click(text):
+                self.require_key(provider or self.cfg.provider)
+                return self.start_ax_click(text, mode, decider, user=user)
         self.require_key(provider or self.cfg.provider)
         # A scripted planner (fake:demo and friends) replays fixed clicks and
         # keys without looking at the screen: never let them reach a real app.
@@ -1358,6 +1460,34 @@ class Session:
         status = "stopped"
         lines = []
         try:
+            if intent.kind == "system":
+                action = intent.text
+                value = intent.count if intent.text == "volume_set" else None
+                if self.mode == "guide":
+                    raise instant.InstantError(self.INSTANT_ERRORS["guide_mode"])
+                if self.mode == "dry-run":
+                    self.tasks.note(f"dry-run: system {action}", t.id)
+                    status = "done"
+                    log(f"route=system kind={action} ok=True elapsed_ms={round((time.monotonic() - t0) * 1000)} err=none")
+                elif self.system_runner is None:
+                    raise instant.InstantError("system controls are not available in this session")
+                else:
+                    ok, err = await asyncio.to_thread(self.system_runner, action, value)
+                    ms = round((time.monotonic() - t0) * 1000)
+                    log(f"route=system kind={action} ok={ok} elapsed_ms={ms} err={err or 'none'}")
+                    if ok:
+                        self.tasks.note(f"system: {action} (ok)", t.id)
+                        status = "done"
+                    else:
+                        self.stopped.add(t.id)
+                        why = err or "system_failed"
+                        self.tasks.note(why, t.id)
+                        await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300])
+                self.tasks.done(t.id)
+                self.current = None
+                await self.publish_tasks()
+                await self.label("Listening")
+                return
             async with asyncio.timeout(self.cfg.max_seconds):
                 await self.fresh(allow_held=True)
                 b = self.brain(decider=decider, model=NoModel())
@@ -1530,6 +1660,7 @@ class Session:
         self.live = agent
         self.drop_audio()
         self.audio_overflow = False
+        log(f"live_state connected=True mode={self.mode} live_provider={backend.name}")
         await self.emit("live.state", on=True, provider=backend.name, fps=backend.max_fps, audio_rate=24000)
         # Listening tells clients to drop pending commands and release held input.
         if not self.turn_busy():
@@ -1543,6 +1674,7 @@ class Session:
         try:
             await agent.close()
         finally:
+            log(f"live_state connected=False mode={self.mode} live_provider={agent.backend.name} disconnected={disconnected}")
             # A replacement may have started while the old backend was closing,
             # and may even have stopped or been refused already (public #1374):
             # then `self.live` is None again, but this old end is not news.

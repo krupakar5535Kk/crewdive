@@ -29,23 +29,30 @@ from .. import draw, instant
 from ..audio.utterance import is_stop
 from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
 from ..decide.base import Question
+from ..mac_control import parse_ax_click, parse_voice_confirm
 from ..redact import redact
 from ..types import Frame, ToolSpec
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
 from .resolve import Found, Resolver
 
-LIVE_PROMPT = f"""You are Freefall, a voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
 
-Act with tools immediately whenever the request asks to open an app/site, search, scroll, click, type, or navigate — NEVER answer verbally ("Sure, opening...") without calling a tool first. Harmless steps need no permission. Keep spoken replies to a few words and never read out coordinates.
+def _log(msg: str) -> None:
+    """Write unbuffered diagnostic lines to stderr (Freefall.app keeps stderr in brain.log)."""
+    print(msg, file=sys.stderr, flush=True)
+
+
+LIVE_PROMPT = f"""You are Freefall, a whole-Mac voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
+
+Act with tools immediately whenever the request asks to open/switch any app, visit a site, search, type/dictate text, press shortcuts, scroll, click, control volume/media, or navigate — NEVER answer verbally ("Sure, opening...") without calling a tool first. Harmless steps need no permission. Keep spoken replies to a few words and never read out coordinates.
 
 Tools:
 - act(lines): run Freefall command lines in order, one per item:
     open "App"         open "https://..."
     click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
     type "text"        press enter         press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300
-  Prefer open for apps and sites (one fast step): e.g. open "Google Chrome" then open "https://www.youtube.com/results?search_query=best+music", or open "https://chatgpt.com/?q=best+mobiles+under+15k". Never use Spotlight/clicking Dock when open works.
-  If a tool returns dedup=true ("already executed"), do NOT retry or open duplicate tabs — just confirm briefly.
-  @"target" is a short description of a visible element ("search field", "Search button", "second result"); Freefall locates it. A ref from find (@t1) also works. Never write pixel coordinates.
+  Prefer open for apps and sites (one fast step): e.g. open "Notes", open "Google Chrome" then open "https://www.youtube.com/results?search_query=best+music", or open "https://chatgpt.com/?q=best+mobiles+under+15k". Never use Spotlight/clicking Dock when open works.
+  If a tool returns dedup=true ("already executed"), do NOT retry, re-type, or open duplicate tabs — just confirm briefly.
+  @"target" is a short description of a visible element ("search field", "Search button", "Ask anything"); Freefall locates it via Accessibility first. Never write pixel coordinates.
   To fill a field: click @"the field", then type "text", then press enter if it should submit.
 - find(target): check whether an element exists and where; returns a ref like t1.
 - check(question): yes/no question about the current screen, answered by a fast verifier. Use it to confirm an outcome instead of guessing.
@@ -54,14 +61,14 @@ Tools:
     circle @"target" 30    step 1 @"target" "Type here"    label @"target" "This one"    arrow 40 40 @"target"
     answer "a written answer with details"    clear
   @"target" becomes the target's centre. Drawings fade after a few seconds; Esc clears them.
-- task(op, text): op "delegate" hands long or multi-app jobs to the planner/fast router (always pass the user's COMPLETE multi-step instruction verbatim — never truncate "open Chrome and search YouTube for best music" down to "open Chrome"), "add" notes a task for later, "status" lists tasks, "stop" stops the delegated job.
+- task(op, text): op "delegate" hands long or multi-step visual jobs to the planner (always pass the user's COMPLETE multi-step instruction verbatim — never truncate it), "add" notes a task for later, "status" lists tasks, "stop" stops the delegated job.
 
 If a tool fails, fix it or tell the user in a few words. If the user corrects you, follow the correction. Spelled letters ("J E V") mean that exact word."""
 
 INSTANT_DEDUP_S = 6.0
 HYBRID_TAB_KEYS = frozenset({("control", "tab"), ("control", "shift", "tab")})
 _TYPE_ARG_RX = re.compile(r'^(type\s+)"(?:\\.|[^"\\])*"', re.I)
-_SPOKEN_TYPE_RX = re.compile(r"^\s*(type)\s+.+$", re.I)
+_SPOKEN_TYPE_RX = re.compile(r"^\s*(?:type|write|dictate|enter\s+text)\s+.+$", re.I)
 
 
 def _safe_log_line(line: str) -> str:
@@ -69,7 +76,7 @@ def _safe_log_line(line: str) -> str:
     raw = (line or "").replace("\n", " ").strip()
     cleaned = _TYPE_ARG_RX.sub(r'\1"<redacted>"', raw)
     if cleaned == raw:
-        cleaned = _SPOKEN_TYPE_RX.sub(r"\1 <redacted>", raw)
+        cleaned = _SPOKEN_TYPE_RX.sub("type <redacted>", raw)
     return redact(cleaned)[:160]
 
 
@@ -347,9 +354,10 @@ class LiveAgent:
         # Set by a spoken "stop" until the user speaks again: the agent's
         # voice is dropped and its tool calls (duplex ones come late) refused.
         self.heard_stop = False
-        # Hybrid instant fast-path state: dedup recent open commands so both
-        # finalized transcripts and Gemini's follow-up tool_call never double-open.
+        # Hybrid instant fast-path state: dedup recent open commands (6 s) and
+        # same-turn executed commands (so Gemini never double-types or double-opens).
         self._recent_open_lines: list[tuple[float, str]] = []
+        self._turn_executed_sigs: set[tuple[str, ...]] = set()
         self._instant_checked_utterance = False
 
     # ---------------------------------------------------------------- lifecycle
@@ -537,14 +545,16 @@ class LiveAgent:
             self.trace.append({"t": round(s.clock.now(), 3), "user": self.user_text[-200:]})
             await s.emit("live.transcript", role="user", text=self.user_text[-400:], final=ev.final)
             if ev.final:
-                print(
-                    f"live_in final=True chars={len(self.user_text)} text={_safe_log_line(self.user_text)!r}",
-                    flush=True,
-                )
-                if self.duplex and is_stop(self.user_text):
+                match_kind = self._classify_utterance(self.user_text)
+                _log(f"live_tx_in final=True chars={len(self.user_text)} match={match_kind}")
+                if self._maybe_answer_confirm(self.user_text):
+                    self._instant_checked_utterance = True
+                elif self.duplex and is_stop(self.user_text):
                     await self._spoken_stop()
                 else:
                     self._schedule_hybrid_instant(self.user_text)
+            else:
+                _log(f"live_tx_in final=False chars={len(self.user_text)} match=pending")
         elif ev.kind == "transcript_out":
             if self.heard_stop:
                 return
@@ -563,6 +573,7 @@ class LiveAgent:
             if ev.active:
                 self.user_text = ""
                 self._instant_checked_utterance = False
+                self._turn_executed_sigs.clear()
                 if self.duplex:
                     self.heard_stop = False
                     await self._barge_in()
@@ -574,13 +585,17 @@ class LiveAgent:
             self.metrics.interrupts += 1
             await s.emit("live.activity", who="agent", active=False, interrupted=True)
         elif ev.kind == "turn_complete":
-            self._schedule_hybrid_instant(self.user_text)
+            if self._maybe_answer_confirm(self.user_text):
+                self._instant_checked_utterance = True
+            else:
+                self._schedule_hybrid_instant(self.user_text)
             if self.agent_text.strip():
                 self.trace.append({"t": round(s.clock.now(), 3), "agent": self.agent_text[-200:]})
                 await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=True)
             self.agent_text = ""
             self.user_text = ""
             self._instant_checked_utterance = False
+            self._turn_executed_sigs.clear()
         elif ev.kind == "usage" and ev.usage:
             self.metrics.usage.add(ev.usage)
         elif ev.kind == "error":
@@ -617,10 +632,68 @@ class LiveAgent:
         await s.stop()
 
     # -------------------------------------------------------- hybrid instant
-    def _prune_recent_opens(self, now: float) -> None:
-        self._recent_open_lines = [(t, line) for t, line in self._recent_open_lines if 0 <= now - t <= INSTANT_DEDUP_S]
+    def _has_pending_confirm(self) -> bool:
+        fn = getattr(self.s, "has_pending_confirm", None)
+        return bool(fn and fn())
 
-    def _is_recent_open_dup(self, batch: tuple[str, ...]) -> bool:
+    def _maybe_answer_confirm(self, text: str) -> bool:
+        if not self._has_pending_confirm():
+            return False
+        ans = parse_voice_confirm(text)
+        if ans is None:
+            return False
+        fn = getattr(self.s, "answer_pending_confirm", None)
+        if fn and fn(ans):
+            self.trace.append({"t": round(self.s.clock.now(), 3), "voice_confirm": ans})
+            _log(f"route=confirm kind=voice_confirm ok=True elapsed_ms=0 approved={ans}")
+            if not self.duplex:
+                note = "approved" if ans else "cancelled"
+                t = asyncio.create_task(self._send_note(f"[Freefall note] Pending confirmation {note} by voice."))
+                self.tasks.add(t)
+                t.add_done_callback(self.tasks.discard)
+            return True
+        return False
+
+    async def _send_note(self, text: str) -> None:
+        try:
+            await self.backend.send_text(text)
+        except Exception as exc:
+            self.metrics.errors.append(f"hybrid note: {exc}"[:200])
+
+    def _classify_utterance(self, text: str) -> str:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return "none"
+        if self._has_pending_confirm() and parse_voice_confirm(cleaned) is not None:
+            return "confirm"
+        s = self.s
+        front = getattr(s, "state", {}).get("frontmost_app") if isinstance(getattr(s, "state", None), dict) else None
+        app = getattr(s, "target_app", None) or (front if isinstance(front, str) else None)
+        intent = instant.match(
+            cleaned,
+            last_scroll=getattr(s, "last_scroll", None),
+            now=s.clock.now(),
+            platform=getattr(s, "platform", None),
+            app=app,
+        )
+        if intent is not None:
+            return intent.kind
+        if parse_ax_click(cleaned):
+            return "ax_click"
+        return "none"
+
+    def _prune_recent_opens(self, now: float) -> None:
+        recent = getattr(self, "_recent_open_lines", None)
+        if recent is None:
+            self._recent_open_lines = []
+            return
+        self._recent_open_lines = [(t, line) for t, line in recent if 0 <= now - t <= INSTANT_DEDUP_S]
+
+    def _is_recent_dup(self, batch: tuple[str, ...]) -> bool:
+        sig = tuple(line.strip() for line in batch)
+        turn_sigs = getattr(self, "_turn_executed_sigs", None)
+        if turn_sigs is not None and sig in turn_sigs:
+            return True
         if not _is_open_only(batch):
             return False
         now = self.s.clock.now()
@@ -628,14 +701,19 @@ class LiveAgent:
         seen = {line for _, line in self._recent_open_lines}
         return all(line.strip() in seen for line in batch)
 
-    def _record_recent_opens(self, batch: tuple[str, ...]) -> None:
+    def _record_executed(self, batch: tuple[str, ...]) -> None:
+        sig = tuple(line.strip() for line in batch)
+        turn_sigs = getattr(self, "_turn_executed_sigs", None)
+        if turn_sigs is None:
+            turn_sigs = set()
+            self._turn_executed_sigs = turn_sigs
+        turn_sigs.add(sig)
         if not _is_open_only(batch):
             return
         now = self.s.clock.now()
         self._prune_recent_opens(now)
-        for line in batch:
-            norm = line.strip()
-            self._recent_open_lines.append((now, norm))
+        for line in sig:
+            self._recent_open_lines.append((now, line))
 
     def _schedule_hybrid_instant(self, text: str) -> None:
         if self._instant_checked_utterance or self.heard_stop or self.closed:
@@ -655,55 +733,88 @@ class LiveAgent:
             platform=getattr(s, "platform", None),
             app=app,
         )
-        if intent is None:
+        if intent is not None:
+            allowed = intent.kind in ("open", "scroll", "type", "macro", "system") or (
+                intent.kind == "press" and (intent.keys in HYBRID_TAB_KEYS or len(intent.keys) >= 1)
+            )
+            if not allowed:
+                return
+            self._instant_checked_utterance = True
+            task = asyncio.create_task(self._run_hybrid_instant(cleaned, intent))
+            self.tasks.add(task)
+            task.add_done_callback(self.tasks.discard)
             return
-        if intent.kind not in ("open", "scroll") and not (intent.kind == "press" and intent.keys in HYBRID_TAB_KEYS):
+        if parse_ax_click(cleaned) and getattr(s, "try_ax_click", None) is not None:
+            self._instant_checked_utterance = True
+            task = asyncio.create_task(self._run_hybrid_ax_click(cleaned))
+            self.tasks.add(task)
+            task.add_done_callback(self.tasks.discard)
+
+    async def _run_hybrid_ax_click(self, text: str) -> None:
+        t0 = self.s.clock.now()
+        try:
+            async with self.act_lock:
+                with self.s.live_turn() as held:
+                    if not held:
+                        return
+                    handled, err, ms = await self.s.try_ax_click(text)
+        except Exception as exc:
+            _log(f"route=ax_click kind=click ok=False elapsed_ms=0 err={redact(str(exc))[:120]}")
             return
-        self._instant_checked_utterance = True
-        task = asyncio.create_task(self._run_hybrid_instant(cleaned, intent))
-        self.tasks.add(task)
-        task.add_done_callback(self.tasks.discard)
+        if not handled:
+            return
+        ok = err is None
+        _log(f"route=ax_click kind=click ok={ok} elapsed_ms={ms} err={redact(err or 'none')[:120]}")
+        self.trace.append({"t": round(t0, 3), "ms": ms, "route": "ax_click", "ok": ok, "error": err})
+        if ok and not self.duplex:
+            await self._send_note("[Freefall note] Clicked matching element via Accessibility. Confirm briefly.")
 
     async def _run_hybrid_instant(self, text: str, intent: instant.Intent) -> None:
         t0 = self.s.clock.now()
+        if intent.kind == "system":
+            runner = getattr(self.s, "system_runner", None)
+            if getattr(self.s, "mode", None) == "dry-run":
+                _log(f"route=system kind={intent.text} ok=True elapsed_ms=0 err=none")
+                return
+            if runner is None:
+                _log(f"route=system kind={intent.text} ok=False elapsed_ms=0 err=unavailable")
+                return
+            val = intent.count if intent.text == "volume_set" else None
+            ok, err = await asyncio.to_thread(runner, intent.text, val)
+            ms = round((self.s.clock.now() - t0) * 1000)
+            _log(f"route=system kind={intent.text} ok={ok} elapsed_ms={ms} err={err or 'none'}")
+            if ok and not self.duplex:
+                await self._send_note(f"[Freefall note] Executed system control {intent.text}. Confirm briefly.")
+            return
         frame = self.s.ring.newest()
         width, height = (frame.width, frame.height) if frame is not None else (0, 0)
         try:
             lines = instant.plan(intent, width, height)
         except instant.InstantError as exc:
-            print(
-                f"live_in={_safe_log_line(text)!r} route=instant tool=act ok=False elapsed_ms=0 error={redact(str(exc))[:120]}",
-                flush=True,
-            )
+            _log(f"route=instant kind={intent.kind} ok=False elapsed_ms=0 err={redact(str(exc))[:120]}")
             return
         result = await self.tool_act(lines)
         ms = round((self.s.clock.now() - t0) * 1000)
         ok = bool(result.get("ok", False))
-        err = f" error={redact(str(result.get('error', '')))[:160]}" if not ok else ""
+        err = redact(str(result.get("error", "")))[:120] if not ok else "none"
         route = "dedup" if result.get("dedup") else "instant"
-        print(
-            f"live_in={_safe_log_line(text)!r} route={route} tool=act lines={_safe_log_args({'lines': lines})} ok={ok} elapsed_ms={ms}{err}",
-            flush=True,
-        )
+        _log(f"route={route} kind={intent.kind} ok={ok} elapsed_ms={ms} err={err}")
         self.trace.append(
             {
                 "t": round(t0, 3),
                 "ms": ms,
                 "route": route,
                 "tool": "act",
-                "args": {"lines": lines},
+                "args": {"lines": [_safe_log_line(l) for l in lines]},
                 "result": result,
             }
         )
         if ok and not result.get("dedup") and not self.duplex:
-            try:
-                await self.backend.send_text(
-                    "[Freefall note] Already executed: "
-                    + "; ".join(lines)
-                    + ". Do not repeat these commands; confirm briefly."
-                )
-            except Exception as exc:
-                self.metrics.errors.append(f"hybrid note: {exc}"[:200])
+            await self._send_note(
+                "[Freefall note] Already executed: "
+                + "; ".join(_safe_log_line(l) for l in lines)
+                + ". Do not repeat these commands; confirm briefly."
+            )
 
     # ------------------------------------------------------------------- tools
     async def _tool(self, ev: LiveEvent) -> None:
@@ -735,17 +846,20 @@ class LiveAgent:
         done = self.s.clock.now()
         self.last_tool_t = done
         ok = bool(result.get("ok", True))
-        route = "dedup" if result.get("dedup") else ("planner" if ev.name == "task" and ev.args.get("op") == "delegate" else "live_act" if ev.name == "act" else f"live_{ev.name}")
+        route = (
+            "dedup"
+            if result.get("dedup")
+            else ("planner" if ev.name == "task" and ev.args.get("op") == "delegate" else "live_act" if ev.name == "act" else f"live_{ev.name}")
+        )
         self.metrics.tool_calls.append(
             {"t": t0, "done_t": done, "name": ev.name, "args": ev.args, "ok": ok}
         )
         self.trace.append(
             {"t": round(t0, 3), "ms": round((done - t0) * 1000), "route": route, "tool": ev.name, "args": ev.args, "result": result}
         )
-        err = f" error={redact(str(result.get('error', '')))[:160]}" if not ok else ""
-        print(
-            f"live tool={ev.name} route={route} args={_safe_log_args(ev.args)} ok={ok} elapsed_ms={round((done - t0) * 1000)}{err}",
-            flush=True,
+        err = redact(str(result.get("error", "")))[:120] if not ok else "none"
+        _log(
+            f"route={route} kind={ev.name} ok={ok} elapsed_ms={round((done - t0) * 1000)} err={err}"
         )
         await self._reply(ev, result)
 
@@ -840,7 +954,7 @@ class LiveAgent:
         async with self.act_lock:
             if self.denials != denials:
                 return {"ok": False, "done": done, "error": QUEUED_AFTER_DENY}
-            if self._is_recent_open_dup(batch):
+            if self._is_recent_dup(batch):
                 return {"ok": True, "dedup": True, "done": [], "note": "already executed"}
             # One turn for the whole batch: a typed request, an instant
             # command or a delegated task cannot start between two lines
@@ -864,9 +978,8 @@ class LiveAgent:
                         if act_denied(status):
                             self.denials += 1
                         return {"ok": False, "done": done, "error": status}
-            self._record_recent_opens(batch)
-            if _is_open_only(batch):
-                self._instant_checked_utterance = True
+            self._record_executed(batch)
+            self._instant_checked_utterance = True
         return {"ok": True, "done": done}
 
     async def tool_draw(self, lines: list[str] | str = ()) -> dict:

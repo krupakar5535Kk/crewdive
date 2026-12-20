@@ -37,6 +37,7 @@ from .act.keys import parse_combo
 from .platforms import resolve_platform
 from .commands import MAX_TYPE_CHARS, quote
 from .commands import MAX_OPEN_CHARS as MAX_LINK_CHARS
+from .mac_control import discover_mac_apps, parse_system_control, resolve_installed_app
 from .open_links import KNOWN_SITES, instant_link, link_error, search_url
 
 REPEAT_WINDOW_S = 15.0
@@ -146,7 +147,21 @@ _SHORTCUT_PHRASES = {
         r"|(?:recarga|recargar|actualiza|actualizar)(?:\s+(?:la|esta)\s+p[aá]gina)?"
     ),
     "new_tab": r"(?:open\s+)?(?:a\s+)?new\s+tab|(?:abr[ea]\s+)?(?:una\s+)?nueva\s+pesta[nñ]a",
+    "close_tab": r"close\s+(?:the\s+|this\s+)?tab",
+    "address_bar": r"(?:focus\s+|go\s+to\s+|select\s+)?(?:the\s+)?address\s+bar",
     "undo": r"undo(?:\s+(?:that|it|this))?|deshac(?:er|e)(?:\s+eso)?",
+    "redo": r"redo(?:\s+(?:that|it|this))?",
+    "select_all": r"select\s+all",
+    "copy": r"copy(?:\s+(?:that|it|this))?",
+    "paste": r"paste(?:\s+(?:that|it|this))?",
+    "cut": r"cut(?:\s+(?:that|it|this))?",
+    "save": r"save(?:\s+(?:that|it|this|the\s+file|file))?",
+    "new_window": r"(?:open\s+)?(?:a\s+)?new\s+window",
+    "close_window": r"close\s+(?:the\s+|this\s+)?window",
+    "hide_app": r"hide\s+(?:the\s+|this\s+)?app",
+    "switch_app": r"(?:switch|next)\s+app",
+    "minimize": r"minimize(?:\s+(?:the\s+|this\s+)?window)?",
+    "spotlight": r"(?:open\s+)?spotlight",
 }
 _SHORTCUT = re.compile("^(?:" + "|".join(f"(?P<{name}>{rx})" for name, rx in _SHORTCUT_PHRASES.items()) + ")$", re.I)
 # These keys mean something else outside a browser: cmd+r is Run in Xcode and
@@ -154,7 +169,8 @@ _SHORTCUT = re.compile("^(?:" + "|".join(f"(?P<{name}>{rx})" for name, rx in _SH
 # in Mail, cmd+f finds in the source, not on a page. They run locally only
 # when the app input goes to is a known browser; anywhere else (or when the
 # brain does not know the app) the phrase goes to the model. Undo is global.
-BROWSER_ONLY = frozenset({"find", "back", "forward", "reload", "new_tab"})
+BROWSER_ONLY = frozenset({"find", "back", "forward", "reload", "new_tab", "close_tab", "address_bar"})
+MAC_ONLY_SHORTCUTS = frozenset({"hide_app", "minimize", "spotlight"})
 # Browser app names as the clients report them (macOS localizedName, the
 # Windows and Linux target's name), lowercased, without ".exe".
 _BROWSER_NAMES = frozenset(
@@ -203,12 +219,35 @@ def is_browser(app: str | None) -> bool:
 
 def _shortcut_keys(name: str, platform: str | None) -> tuple[str, ...]:
     mac = resolve_platform(platform) == "macos"
+    mod = "cmd" if mac else "control"
     if name == "back":
         return ("cmd", "[") if mac else ("alt", "left")
     if name == "forward":
         return ("cmd", "]") if mac else ("alt", "right")
-    key = {"find": "f", "reload": "r", "new_tab": "t", "undo": "z"}[name]
-    return ("cmd" if mac else "control", key)
+    if name == "redo":
+        return (mod, "shift", "z")
+    if name == "switch_app":
+        return ("cmd", "tab") if mac else ("alt", "tab")
+    if name == "spotlight":
+        return ("cmd", "space")
+    key = {
+        "find": "f",
+        "reload": "r",
+        "new_tab": "t",
+        "close_tab": "w",
+        "address_bar": "l",
+        "undo": "z",
+        "select_all": "a",
+        "copy": "c",
+        "paste": "v",
+        "cut": "x",
+        "save": "s",
+        "new_window": "n",
+        "close_window": "w",
+        "hide_app": "h",
+        "minimize": "m",
+    }[name]
+    return (mod, key)
 
 
 _REPEAT = re.compile(
@@ -237,7 +276,11 @@ class Intent:
 
 
 def _resolve_app_target(name: str, platform: str | None) -> str:
+    if name.lower().endswith(".app"):
+        return name
     if resolve_platform(platform) == "macos":
+        if installed := resolve_installed_app(name):
+            return installed
         key = " ".join(name.lower().split())
         if mapped := _MAC_APP_ALIASES.get(key):
             return mapped
@@ -398,10 +441,18 @@ def match(
     if not isinstance(text, str) or "\n" in text.strip() or len(text) > MAX_TYPE_CHARS + 16:
         return None
     # Do this before stripping sentence punctuation: a final dot or ! may
-    # belong to the address. Keep multi-part requests on the planner path.
+    # belong to the address or verbatim dictation.
     request = _strip_leading_fillers(text)
     if please := _PLEASE_SUFFIX.search(request):
         request = request[: please.start()].rstrip().removesuffix(",")
+    if dm := re.fullmatch(r"(?:dictate|enter\s+text)\s+(.+)", request.replace("’", "'"), re.I):
+        raw_body = dm.group(1)
+        body = _quoted(raw_body)
+        if body is None:
+            body = raw_body
+        if not body or len(body) > MAX_TYPE_CHARS or "\n" in body or not body.isprintable():
+            return None
+        return Intent("type", text=body)
     if match_open := re.fullmatch(r"open\s+(.+)", request, re.I):
         rest = match_open[1]
         quoted = _quoted(rest)
@@ -446,13 +497,27 @@ def match(
         # only this copy: the text that gets typed must stay as it was sent.
         m = _SHORTCUT.match(unicodedata.normalize("NFC", low).lstrip("¡¿").strip())
         if m and m.lastgroup:
+            if m.lastgroup in MAC_ONLY_SHORTCUTS and resolve_platform(platform) != "macos":
+                return None
             if m.lastgroup in BROWSER_ONLY and not is_browser(app):
                 # Not here, and not as anything else either: "open the find
                 # bar" must not become `open "find bar"`.
                 return None
             return Intent("press", keys=_shortcut_keys(m.lastgroup, platform))
 
-    if verb == "type" and rest:
+    # Safe multi-step editing/find macros (always run through SafetyGate).
+    if low in {"clear that", "clear this", "clear field", "clear text"}:
+        mod = "cmd" if resolve_platform(platform) == "macos" else "control"
+        return Intent("macro", targets=(f"press {mod}+a", "press backspace"))
+    if fm := re.fullmatch(r"(?:find\s+on\s+page|search\s+on\s+page\s+for)\s+(.+)", s, re.I):
+        if is_browser(app):
+            q = _quoted(fm.group(1)) or fm.group(1).strip()
+            if q and len(q) <= 120 and "\n" not in q and q.isprintable():
+                mod = "cmd" if resolve_platform(platform) == "macos" else "control"
+                return Intent("macro", targets=(f"press {mod}+f", "type " + quote(q)))
+        return None
+
+    if verb in {"type", "write"} and rest:
         q = _quoted(rest)
         if q is not None:
             body = q
@@ -469,6 +534,36 @@ def match(
     # Fast deterministic browser/site/search/ChatGPT routing before generic single-verb match.
     if fast := _match_browser_or_site_open(s, platform):
         return fast
+
+    # Allowlisted macOS volume/media controls (checked AFTER "play ... on YouTube").
+    if resolve_platform(platform) == "macos":
+        if sys_cmd := parse_system_control(s):
+            action, value = sys_cmd
+            return Intent("system", text=action, count=value if value is not None else 0)
+
+    # Dynamic installed-app launch/switch and safe domain navigation (`go to example.com`).
+    if am := re.fullmatch(r"(?:launch|start|switch\s+to|focus|bring\s+up|go\s+to)\s+(?:(?:the|my)\s+)?(.+)", s, re.I):
+        target_raw = am.group(1).strip()
+        target_raw = re.sub(r"\s+(?:app|application|for me|right now|quickly|bro)$", "", target_raw, flags=re.I).strip()
+        if not target_raw or _SHELL_BAD.search(target_raw):
+            return None
+        # `go to the previous tab` / `next tab` stay on tab shortcut handling below.
+        if re.fullmatch(r"(?:next|previous|prev)\s+tab", target_raw, re.I):
+            pass
+        elif target_raw.lower() in KNOWN_SITES and s.lower().startswith("go to"):
+            return Intent("open", text=KNOWN_SITES[target_raw.lower()])
+        elif (
+            s.lower().startswith("go to")
+            and not any(c.isspace() for c in target_raw)
+            and (link := instant_link(target_raw))
+            and link.startswith("https://")
+            and link_error(link) is None
+        ):
+            return Intent("open", text=link)
+        elif resolve_platform(platform) == "macos":
+            # Only dynamically discovered installed `.app` bundles (strict allowlist).
+            if installed := resolve_installed_app(target_raw, discover_mac_apps()):
+                return Intent("open", text=installed)
 
     if verb == "open" and rest:
         name = re.sub(r"^(the|my)\s+", "", rest, flags=re.I).strip()
@@ -602,6 +697,10 @@ def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | Non
                 raise InstantError(f"open address exceeds {MAX_LINK_CHARS} characters")
             lines.append("open " + quote(item))
         return lines
+    if k == "macro":
+        return list(intent.targets)
+    if k == "system":
+        raise InstantError("system control runs directly, not via command lines")
     if k == "click":
         if pointer is None:
             raise InstantError(

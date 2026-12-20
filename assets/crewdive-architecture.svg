@@ -1,56 +1,93 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 260" width="1120" height="260" role="img" aria-label="CrewDive architecture diagram">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 420" width="1280" height="420" role="img" aria-label="CrewDive whole-Mac architecture diagram">
   <defs>
-    <linearGradient id="arch-gold" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#D4AF37"/>
-      <stop offset="100%" stop-color="#F2D16B"/>
+    <linearGradient id="arch-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0A0A0C"/>
+      <stop offset="100%" stop-color="#15151A"/>
     </linearGradient>
-    <marker id="arrow-gold" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
-      <path d="M0,1 L9,5 L0,9 z" fill="#D4AF37"/>
+    <linearGradient id="gold-line" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#F6DA7B"/>
+      <stop offset="100%" stop-color="#D4AF37"/>
+    </linearGradient>
+    <marker id="arrow-gold" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="10" markerHeight="10" orient="auto-start-reverse">
+      <path d="M 1 1 L 11 6 L 1 11 z" fill="#D4AF37"/>
     </marker>
-    <marker id="arrow-crimson" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
-      <path d="M0,1 L9,5 L0,9 z" fill="#DC2626"/>
+    <marker id="arrow-crimson" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="10" markerHeight="10" orient="auto-start-reverse">
+      <path d="M 1 1 L 11 6 L 1 11 z" fill="#B91C1C"/>
     </marker>
   </defs>
-  <rect width="1120" height="260" rx="18" fill="#0A0A0C" stroke="#27272A" stroke-width="1.5"/>
-  <text x="40" y="42" font-family="SF Pro Display, -apple-system, Arial, sans-serif" font-size="16" font-weight="700" fill="#D4AF37" letter-spacing="1.2">ARCHITECTURE</text>
 
-  <!-- Node 1 -->
-  <rect x="40" y="78" width="210" height="120" rx="14" fill="#18181D" stroke="#D4AF37" stroke-width="1.5"/>
-  <text x="145" y="114" text-anchor="middle" font-family="SF Pro Display, -apple-system, Arial, sans-serif" font-size="17" font-weight="700" fill="#F9FAFB">Voice / Live Mode</text>
-  <text x="145" y="140" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="12" fill="#D1D5DB">Mic PCM + ScreenCaptureKit</text>
-  <text x="145" y="164" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="11.5" fill="#9CA3AF">gemini-live-1 / duplex-1</text>
+  <rect width="1280" height="420" rx="22" fill="url(#arch-bg)"/>
+  <rect x="2" y="2" width="1276" height="416" rx="20" fill="none" stroke="#2B2B35" stroke-width="2"/>
 
-  <!-- Split arrows -->
-  <line x1="250" y1="118" x2="318" y2="110" stroke="#D4AF37" stroke-width="2.2" marker-end="url(#arrow-gold)"/>
-  <line x1="250" y1="158" x2="318" y2="168" stroke="#DC2626" stroke-width="2.2" marker-end="url(#arrow-crimson)"/>
+  <!-- Header -->
+  <text x="54" y="54" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif"
+        font-size="24" font-weight="700" fill="#F2D16B" letter-spacing="0.4">CREWDIVE EXECUTION PIPELINE</text>
+  <text x="1226" y="54" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', Arial, sans-serif"
+        font-size="16" font-weight="500" fill="#A1A1AA">Unbuffered redacted logs · Zero shell=True</text>
+  <line x1="54" y1="74" x2="1226" y2="74" stroke="#2A2A34" stroke-width="1.5"/>
 
-  <!-- Node 2a: Fast router -->
-  <rect x="326" y="64" width="250" height="72" rx="12" fill="#18181D" stroke="#D4AF37" stroke-width="1.5"/>
-  <text x="451" y="94" text-anchor="middle" font-family="SF Pro Display, -apple-system, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#F2D16B">Fast Compound Router</text>
-  <text x="451" y="116" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="11.5" fill="#9CA3AF">instant.py · open_links.py (41–935 ms)</text>
+  <!-- Stage 1: Voice / Live Audio -->
+  <rect x="52" y="112" width="236" height="236" rx="18" fill="#18181D" stroke="#D4AF37" stroke-width="2"/>
+  <rect x="52" y="112" width="236" height="44" rx="18" fill="#D4AF37" fill-opacity="0.16"/>
+  <text x="170" y="141" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif"
+        font-size="18" font-weight="700" fill="#F6DA7B">1. INPUT</text>
+  <text x="170" y="198" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif"
+        font-size="23" font-weight="700" fill="#FFFFFF">Voice / Live Audio</text>
+  <g font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', Arial, sans-serif" font-size="16" fill="#D4D4DC" text-anchor="middle">
+    <text x="170" y="242">Gemini Live Audio</text>
+    <text x="170" y="272">Opt-in Full-Duplex</text>
+    <text x="170" y="302">Control Socket / Text</text>
+  </g>
 
-  <!-- Node 2b: Cloud Live / Planner -->
-  <rect x="326" y="148" width="250" height="72" rx="12" fill="#18181D" stroke="#B91C1C" stroke-width="1.5"/>
-  <text x="451" y="178" text-anchor="middle" font-family="SF Pro Display, -apple-system, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#FCA5A5">Gemini Live &amp; Planner</text>
-  <text x="451" y="200" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="11.5" fill="#9CA3AF">Visual actions · AX tree · tool calls</text>
+  <!-- Arrow 1 -> 2 -->
+  <line x1="292" y1="230" x2="338" y2="230" stroke="url(#gold-line)" stroke-width="3.5" marker-end="url(#arrow-gold)"/>
 
-  <!-- Arrows to SafetyGate & Execution -->
-  <line x1="576" y1="100" x2="640" y2="128" stroke="#D4AF37" stroke-width="2.2" marker-end="url(#arrow-gold)"/>
-  <line x1="576" y1="184" x2="640" y2="148" stroke="#DC2626" stroke-width="2.2" marker-end="url(#arrow-crimson)"/>
+  <!-- Stage 2: Hybrid Router -->
+  <rect x="348" y="112" width="290" height="236" rx="18" fill="#18181D" stroke="#D4AF37" stroke-width="2"/>
+  <rect x="348" y="112" width="290" height="44" rx="18" fill="#D4AF37" fill-opacity="0.16"/>
+  <text x="493" y="141" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif"
+        font-size="18" font-weight="700" fill="#F6DA7B">2. ROUTER</text>
+  <text x="493" y="198" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif"
+        font-size="23" font-weight="700" fill="#FFFFFF">Hybrid Router</text>
+  <g font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', Arial, sans-serif" font-size="16" fill="#D4D4DC" text-anchor="middle">
+    <text x="493" y="238">App Launch · AX Click</text>
+    <text x="493" y="268">Dictation · Shortcuts</text>
+    <text x="493" y="298">Volume/Media · Vision Planner</text>
+  </g>
 
-  <!-- Node 3 -->
-  <rect x="648" y="78" width="210" height="120" rx="14" fill="#18181D" stroke="#D4AF37" stroke-width="1.5"/>
-  <text x="753" y="112" text-anchor="middle" font-family="SF Pro Display, -apple-system, Arial, sans-serif" font-size="16" font-weight="700" fill="#F9FAFB">SafetyGate + Mode</text>
-  <text x="753" y="138" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="12" fill="#D1D5DB">Dry-run · Background · Drive</text>
-  <text x="753" y="162" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="11.5" fill="#9CA3AF">Confirmations · Masking</text>
+  <!-- Arrow 2 -> 3 -->
+  <line x1="642" y1="230" x2="688" y2="230" stroke="#B91C1C" stroke-width="3.5" marker-end="url(#arrow-crimson)"/>
 
-  <line x1="858" y1="138" x2="914" y2="138" stroke="#D4AF37" stroke-width="2.2" marker-end="url(#arrow-gold)"/>
+  <!-- Stage 3: SafetyGate & Modes -->
+  <rect x="698" y="112" width="268" height="236" rx="18" fill="#18181D" stroke="#B91C1C" stroke-width="2"/>
+  <rect x="698" y="112" width="268" height="44" rx="18" fill="#B91C1C" fill-opacity="0.22"/>
+  <text x="832" y="141" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif"
+        font-size="18" font-weight="700" fill="#FCA5A5">3. GUARDRAILS</text>
+  <text x="832" y="198" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif"
+        font-size="23" font-weight="700" fill="#FFFFFF">SafetyGate &amp; Modes</text>
+  <g font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', Arial, sans-serif" font-size="16" fill="#D4D4DC" text-anchor="middle">
+    <text x="832" y="238">Dry-run / Background</text>
+    <text x="832" y="268">Drive / Guide</text>
+    <text x="832" y="298">Password Mask · Voice Confirm</text>
+  </g>
 
-  <!-- Node 4 -->
-  <rect x="922" y="78" width="160" height="120" rx="14" fill="#18181D" stroke="#52525B" stroke-width="1.5"/>
-  <text x="1002" y="114" text-anchor="middle" font-family="SF Pro Display, -apple-system, Arial, sans-serif" font-size="16.5" font-weight="700" fill="#F9FAFB">macOS</text>
-  <text x="1002" y="138" text-anchor="middle" font-family="SF Pro Text, -apple-system, Arial, sans-serif" font-size="13.5" fill="#D1D5DB">Chrome · YouTube</text>
-  <text x="1002" y="160" text-anchor="middle" font-family="SF Pro Text, -apple-system, Arial, sans-serif" font-size="13.5" fill="#D1D5DB">ChatGPT · Apps</text>
+  <!-- Arrow 3 -> 4 -->
+  <line x1="970" y1="230" x2="1016" y2="230" stroke="url(#gold-line)" stroke-width="3.5" marker-end="url(#arrow-gold)"/>
 
-  <text x="40" y="236" font-family="SF Pro Text, -apple-system, Arial, sans-serif" font-size="12" fill="#71717A">Note: Built on upstream walidboulanouar/freefall (MIT) with deterministic browser routing and Intel macOS support.</text>
+  <!-- Stage 4: macOS Desktop -->
+  <rect x="1026" y="112" width="202" height="236" rx="18" fill="#18181D" stroke="#D4AF37" stroke-width="2"/>
+  <rect x="1026" y="112" width="202" height="44" rx="18" fill="#D4AF37" fill-opacity="0.16"/>
+  <text x="1127" y="141" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif"
+        font-size="18" font-weight="700" fill="#F6DA7B">4. TARGET</text>
+  <text x="1127" y="198" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif"
+        font-size="23" font-weight="700" fill="#FFFFFF">macOS Desktop</text>
+  <g font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', Arial, sans-serif" font-size="16" fill="#D4D4DC" text-anchor="middle">
+    <text x="1127" y="242">Any App</text>
+    <text x="1127" y="272">Window &amp; Input</text>
+    <text x="1127" y="302">Browser</text>
+  </g>
+
+  <!-- Bottom feedback caption -->
+  <text x="640" y="385" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', Arial, sans-serif"
+        font-size="15" font-weight="500" fill="#A1A1AA">Screen frames (up to 1 fps, masked) &amp; Accessibility tree feed back continuously · Esc twice stops Drive immediately</text>
 </svg>

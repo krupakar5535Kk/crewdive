@@ -87,9 +87,10 @@ def _task_id_start() -> int:
 
 
 class Hub:
-    def __init__(self, cfg, owner_token=None, browser_opener=None):
+    def __init__(self, cfg, owner_token=None, browser_opener=None, system_runner=None):
         self.cfg = cfg
         self.browser_opener = browser_opener
+        self.system_runner = system_runner
         self.sessions = set()
         # A session that proves this token in session.create is the app that
         # started the brain: it may set the user's settings (Drive,
@@ -151,6 +152,7 @@ class Hub:
             s.owner = proof is not None
             s.owner_proof = proof
             s.browser_opener = self.browser_opener
+            s.system_runner = self.system_runner
             await s.create(first["data"])
             self.sessions.add(s)
             async for msg in ws:
@@ -288,12 +290,14 @@ def ws_logger() -> logging.Logger:
 
 
 async def serve(host, port, cfg):
+    from ..mac_control import run_system_control
     from .dispatch import macos_open_url_in_browser
 
     hub = Hub(
         cfg,
         owner_token=take_owner_token(),
         browser_opener=macos_open_url_in_browser if sys.platform == "darwin" else None,
+        system_runner=run_system_control if sys.platform == "darwin" else None,
     )
     path = socket_path(port)
     async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()):
