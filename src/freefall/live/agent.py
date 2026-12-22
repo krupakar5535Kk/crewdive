@@ -31,8 +31,22 @@ from ..audio.utterance import is_stop
 from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
 from ..decide.base import Question
 from ..mac_control import parse_ax_click, parse_voice_confirm
+from ..mac_general import (
+    FOCUS_AMBIGUOUS_PROMPT,
+    FileAction,
+    WindowAction,
+    is_destructive_menu_path,
+    parse_file_command,
+    parse_menu_command,
+    parse_window_command,
+    pick_unique_editable_input,
+    run_file_action,
+    run_menu_action,
+    run_window_action,
+)
 from ..redact import redact
 from ..types import Frame, ToolSpec
+from ..user_shortcuts import UserShortcut, match_shortcut, plan_shortcut
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
 from .resolve import Found, Resolver
 
@@ -44,7 +58,7 @@ def _log(msg: str) -> None:
 
 LIVE_PROMPT = f"""You are Freefall, a whole-Mac voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
 
-Act with tools immediately whenever the request asks to open/switch any app, visit a site, search, type/dictate text, press shortcuts, scroll, click, control volume/media, or navigate — NEVER answer verbally ("Sure, opening...") without calling a tool first. Harmless steps need no permission. Keep spoken replies to one short natural sentence (under ~12 words when confirming an action) and never read out coordinates.
+Act with tools immediately whenever the request asks to open/switch any app, visit a site, search, click a menu-bar item, snap/move/hide a window, find/open/create a user file or folder, type/dictate text, press shortcuts, scroll, click, control volume/media, or navigate — NEVER answer verbally ("Sure, opening...") without calling a tool first. For any unfamiliar Mac instruction not handled automatically, call `act` or `task(op="delegate", text=<complete verbatim user instruction>)` immediately. Harmless steps need no permission. Keep spoken replies to one short natural sentence (under ~12 words when confirming an action) and never read out coordinates or typed text.
 
 Tools:
 - act(lines): run Freefall command lines in order, one per item:
@@ -797,13 +811,23 @@ class LiveAgent:
         except Exception as exc:
             self.metrics.errors.append(f"hybrid note: {exc}"[:200])
 
-    def _match_utterance(self, text: str) -> tuple[str, instant.Intent | None]:
+    def _match_utterance(self, text: str) -> tuple[str, Any]:
         cleaned = (text or "").strip()
         if not cleaned:
             return "none", None
         if self._has_pending_confirm() and parse_voice_confirm(cleaned) is not None:
             return "confirm", None
         s = self.s
+        mode = getattr(s, "mode", None)
+        if mode != "guide" and not is_stop(cleaned):
+            if sc := match_shortcut(cleaned):
+                return "shortcut", sc
+            if menu_path := parse_menu_command(cleaned):
+                return "menu", menu_path
+            if win_act := parse_window_command(cleaned):
+                return "window", win_act
+            if file_act := parse_file_command(cleaned):
+                return "file", file_act
         front = getattr(s, "state", {}).get("frontmost_app") if isinstance(getattr(s, "state", None), dict) else None
         app = getattr(s, "target_app", None) or (front if isinstance(front, str) else None)
         intent = instant.match(
@@ -897,10 +921,31 @@ class LiveAgent:
         _, intent = self._match_utterance(cleaned)
         self._dispatch_hybrid_instant(cleaned, intent)
 
-    def _dispatch_hybrid_instant(self, cleaned: str, intent: instant.Intent | None) -> None:
+    def _dispatch_hybrid_instant(self, cleaned: str, payload: Any) -> None:
         s = self.s
         if getattr(s, "mode", None) == "guide" or is_stop(cleaned):
             return
+        if isinstance(payload, UserShortcut):
+            task = asyncio.create_task(self._run_user_shortcut(payload))
+            self.tasks.add(task)
+            task.add_done_callback(self.tasks.discard)
+            return
+        if isinstance(payload, tuple) and payload and all(isinstance(x, str) for x in payload):
+            task = asyncio.create_task(self._run_general_action("menu", payload))
+            self.tasks.add(task)
+            task.add_done_callback(self.tasks.discard)
+            return
+        if isinstance(payload, WindowAction):
+            task = asyncio.create_task(self._run_general_action("window", payload))
+            self.tasks.add(task)
+            task.add_done_callback(self.tasks.discard)
+            return
+        if isinstance(payload, FileAction):
+            task = asyncio.create_task(self._run_general_action("file", payload))
+            self.tasks.add(task)
+            task.add_done_callback(self.tasks.discard)
+            return
+        intent = payload
         if intent is not None:
             allowed = intent.kind in ("open", "scroll", "type", "macro", "system") or (
                 intent.kind == "press" and (intent.keys in HYBRID_TAB_KEYS or len(intent.keys) >= 1)
@@ -915,6 +960,92 @@ class LiveAgent:
             task = asyncio.create_task(self._run_hybrid_ax_click(cleaned))
             self.tasks.add(task)
             task.add_done_callback(self.tasks.discard)
+
+    async def _run_user_shortcut(self, sc: UserShortcut) -> None:
+        t0 = self.s.clock.now()
+        lines, sys_ops = plan_shortcut(sc, platform=getattr(self.s, "platform", None))
+        ok = True
+        err = "none"
+        if lines:
+            res = await self.tool_act(lines, from_instant=True)
+            ok = bool(res.get("ok", False))
+            if not ok:
+                err = _sanitize_error(str(res.get("error", "")))
+        if ok and sys_ops:
+            if getattr(self.s, "mode", None) == "dry-run":
+                pass
+            else:
+                runner = getattr(self.s, "system_runner", None)
+                if runner is None:
+                    ok, err = False, "system_unavailable"
+                else:
+                    for action, val in sys_ops:
+                        s_ok, s_err = await _to_thread(runner, action, val)
+                        if not s_ok:
+                            ok, err = False, str(s_err or "system_failed")
+                            break
+        ms = round((self.s.clock.now() - t0) * 1000)
+        _log(f"route=shortcut kind={sc.name.lower().replace(' ', '_')} ok={ok} elapsed_ms={ms} err={err}")
+        if ok and not self.duplex:
+            await self._send_note(f"[Freefall note] Ran shortcut {sc.name}. Do not repeat; confirm briefly.")
+
+    async def _ask_general_confirm(self, summary: str) -> bool:
+        ask_fn = getattr(self.s, "ask_user_confirm", None)
+        if callable(ask_fn):
+            return bool(await ask_fn(summary))
+        return False
+
+    async def _run_general_action(self, kind: str, payload: Any) -> None:
+        t0 = self.s.clock.now()
+        mode = getattr(self.s, "mode", None)
+        ok = False
+        err = "none"
+        note = ""
+        if mode == "dry-run":
+            _log(f"route={kind} kind={kind} ok=True elapsed_ms=0 err=dry_run")
+            return
+        if kind == "menu":
+            approved = False
+            if is_destructive_menu_path(payload):
+                approved = await self._ask_general_confirm(f"Click destructive menu item {' > '.join(payload)}?")
+                if not approved:
+                    err = "confirm_required:destructive_menu"
+            if err == "none":
+                ok, m_err = await _to_thread(run_menu_action, payload, confirmed=approved)
+                err = m_err or "none"
+                note = f"Ran menu {' > '.join(payload)}."
+        elif kind == "window":
+            approved = False
+            if payload.destructive:
+                approved = await self._ask_general_confirm(f"Run window action {payload.action}?")
+                if not approved:
+                    err = f"confirm_required:{payload.action}"
+            if err == "none":
+                ok, w_err, press_line = await _to_thread(run_window_action, payload, confirmed=approved)
+                if ok and press_line:
+                    res = await self.tool_act([press_line], from_instant=True)
+                    ok = bool(res.get("ok", False))
+                    err = _sanitize_error(str(res.get("error", ""))) if not ok else "none"
+                else:
+                    err = w_err or "none"
+                note = f"Ran window action {payload.action}."
+        elif kind == "file":
+            approved = False
+            if payload.destructive:
+                approved = await self._ask_general_confirm(f"Confirm file action {payload.op} on {payload.name}?")
+                if not approved:
+                    err = f"confirm_required:{payload.op}"
+            if err == "none":
+                ok, f_err, hits = await _to_thread(run_file_action, payload, confirmed=approved)
+                err = f_err or "none"
+                note = f"File {payload.op}: {len(hits)} match(es)."
+        ms = round((self.s.clock.now() - t0) * 1000)
+        _log(f"route={kind} kind={kind} ok={ok} elapsed_ms={ms} err={_sanitize_error(err) if not ok else 'none'}")
+        if not self.duplex:
+            if ok:
+                await self._send_note(f"[Freefall note] {note} Confirm briefly.")
+            elif err.startswith("confirm_required:"):
+                await self._send_note("[Freefall note] Confirmation required before that action. Ask the user briefly.")
 
     async def _run_hybrid_ax_click(self, text: str) -> None:
         t0 = self.s.clock.now()
@@ -1113,6 +1244,60 @@ class LiveAgent:
                     return None, f'{line!r}: use @"description" or a find ref, not raw coordinates'
         return resolved, None
 
+    async def _try_smart_focus_recovery(self, resolved: str) -> tuple[bool, str | None, str | None]:
+        """Single-shot bounded AX focus recovery for `type` / `press return` in ordinary apps.
+
+        Returns `(recovered, retried_status_or_none, hint_or_none)`. Never loops and
+        never clicks password/secure or ambiguous inputs.
+        """
+        ax_fn = getattr(self.s, "ax_query", None)
+        if not callable(ax_fn):
+            return False, None, FOCUS_UNKNOWN_HINT
+        try:
+            cands = await asyncio.wait_for(ax_fn(), timeout=0.45)
+        except Exception:
+            return False, None, FOCUS_UNKNOWN_HINT
+        status_f, el, prompt = await _to_thread(
+            pick_unique_editable_input, cands, frontmost_app=self._frontmost_app()
+        )
+        if status_f != "ok" or el is None:
+            return False, None, prompt or FOCUS_AMBIGUOUS_PROMPT
+        cx = int(el["x"] + el["w"] / 2)
+        cy = int(el["y"] + el["h"] / 2)
+        click_out = await self.s.live_act([f"click {cx} {cy}"])
+        click_status = click_out[-1] if click_out else "no result"
+        if act_failed(click_status):
+            return False, None, FOCUS_UNKNOWN_HINT
+        wait_fn = getattr(self.s, "wait_for_focus_ready", None)
+        if callable(wait_fn):
+            await wait_fn(max_wait_s=0.35)
+        state = getattr(self.s, "state", None)
+        if not (isinstance(state, dict) and isinstance(state.get("ax_focus"), dict)):
+            return False, None, FOCUS_AMBIGUOUS_PROMPT
+        retry_out = await self.s.live_act([resolved])
+        retry_status = retry_out[-1] if retry_out else "no result"
+        if act_failed(retry_status):
+            return False, retry_status, FOCUS_UNKNOWN_HINT
+        return True, retry_status, None
+
+    async def _verify_post_action(self, resolved: str, pre_front: str | None) -> dict[str, Any] | None:
+        """Lightweight bounded post-action frontmost/focus delta check (<= 450 ms)."""
+        low = resolved.strip().lower()
+        if not (low.startswith("open ") or low.startswith("click ")):
+            return None
+        post_front = self._frontmost_app()
+        if low.startswith("open ") and pre_front is not None and post_front == pre_front:
+            waited = 0.0
+            while waited < 0.45:
+                await asyncio.sleep(0.075)
+                waited += 0.075
+                post_front = self._frontmost_app()
+                if post_front != pre_front:
+                    break
+        if pre_front is None and post_front is None:
+            return None
+        return {"frontmost": post_front, "changed": post_front != pre_front}
+
     async def tool_act(self, lines: list[str] | str = (), *, from_instant: bool = False) -> dict:
         if isinstance(lines, str):
             lines = [l for l in lines.splitlines() if l.strip()]
@@ -1125,6 +1310,7 @@ class LiveAgent:
             return {"ok": False, "done": [], "error": f"act accepts at most {ACT_LINE_LIMIT} lines. No lines ran."}
         batch = tuple(lines)  # the checked batch, unchanged across awaits
         done: list[str] = []
+        last_verified: dict[str, Any] | None = None
         denials = self.denials
         async with self.act_lock:
             if not from_instant and self.denials != denials:
@@ -1149,8 +1335,21 @@ class LiveAgent:
                         self._in_instant_act = False
                     if err:
                         return {"ok": False, "done": done, "error": err}
+                    pre_front = self._frontmost_app()
                     out = await self.s.live_act([resolved])
                     status = out[-1] if out else "no result"
+                    if act_failed(status) and "focused element is unknown" in status.lower():
+                        low_r = resolved.strip().lower()
+                        if low_r.startswith(("type ", "press return", "press enter")):
+                            recovered, retried, hint = await self._try_smart_focus_recovery(resolved)
+                            if recovered and retried is not None:
+                                status = retried
+                            else:
+                                done.append(status)
+                                self.last_act_t = self.s.clock.now()
+                                if act_denied(status):
+                                    self.denials += 1
+                                return {"ok": False, "done": done, "error": retried or status, "hint": hint}
                     done.append(status)
                     self.last_act_t = self.s.clock.now()
                     if act_failed(status):
@@ -1160,6 +1359,9 @@ class LiveAgent:
                         if "focused element is unknown" in status.lower():
                             reply["hint"] = FOCUS_UNKNOWN_HINT
                         return reply
+                    verified = await self._verify_post_action(resolved, pre_front)
+                    if verified is not None:
+                        last_verified = verified
                     # After opening/switching an app, briefly poll for ax_focus before typing/keys.
                     if (
                         resolved.strip().lower().startswith("open ")
@@ -1171,7 +1373,10 @@ class LiveAgent:
                             await wait_fn()
             self._record_executed(batch)
             self._instant_checked_utterance = True
-        return {"ok": True, "done": done}
+        result: dict[str, Any] = {"ok": True, "done": done}
+        if last_verified is not None:
+            result["verified"] = last_verified
+        return result
 
     async def tool_draw(self, lines: list[str] | str = ()) -> dict:
         """Draw lines only (draw.py), through the same path as act: the brain's

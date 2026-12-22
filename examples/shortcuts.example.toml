@@ -1,0 +1,46 @@
+# Optional local voice shortcuts for CrewDive / Freefall.
+# Copy to ~/.config/freefall/shortcuts.toml (chmod 600).
+# Edits apply live without restarting Freefall (cached by mtime + size).
+#
+# Allowed step types: open_app, open_url, hotkey, volume (0..100), mute (bool), macro.
+# Shell commands, javascript:/file:// URLs, and unknown apps are rejected.
+# Exact normalized phrases only — longer natural sentences pass through normally.
+
+[[shortcut]]
+name = "Workspace"
+phrases = ["open workspace", "study mode"]
+steps = [
+  { type = "open_app", target = "Notes" },
+  { type = "open_app", target = "Terminal" },
+]
+
+[[shortcut]]
+name = "Docs"
+phrases = ["open example site"]
+type = "open_url"
+target = "https://example.com"
+browser = "Safari"
+
+[[shortcut]]
+name = "New Tab"
+phrases = ["fresh tab"]
+type = "macro"
+target = "new_tab"
+
+[[shortcut]]
+name = "Quiet Volume"
+phrases = ["focus volume", "quiet mode"]
+type = "volume"
+value = 25
+
+[[shortcut]]
+name = "Mute"
+phrases = ["mute mac"]
+type = "mute"
+value = true
+
+[[shortcut]]
+name = "Unmute"
+phrases = ["unmute mac"]
+type = "mute"
+value = false

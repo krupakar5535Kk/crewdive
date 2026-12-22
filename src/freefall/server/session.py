@@ -1141,6 +1141,149 @@ class Session:
         log(f"voice_confirm approved={bool(approved)}")
         return True
 
+    async def ask_user_confirm(self, summary: str, countdown_s: float = 15.0) -> bool:
+        """Emit a real `confirm.request` and wait for click or voice yes/no."""
+        if self.ws is None:
+            return False
+        cid = "cfm_" + uuid.uuid4().hex[:12]
+        self.register_confirm(cid)
+        try:
+            ans = await self.request(
+                cid,
+                "confirm.request",
+                countdown_s,
+                confirm_id=cid,
+                summary=str(summary)[:200],
+                countdown_s=countdown_s,
+            )
+            return ans is True
+        finally:
+            self.clear_confirm(cid)
+
+    def start_shortcut(self, text: str, sc, mode=None, decider=None, user=False):
+        self.mode = mode or self.mode
+        t = self.tasks.add(text, activate=True)
+        if user:
+            self.user_tasks.add(t.id)
+        self.stopped.discard(t.id)
+        self.asked.discard(t.id)
+        self.current = t.id
+        self.job = asyncio.create_task(self.run_shortcut(t, sc, mode, decider))
+        return self.describe(t)
+
+    async def run_shortcut(self, t, sc, mode=None, decider=None):
+        from ..mac_control import run_system_control
+        from ..user_shortcuts import plan_shortcut
+
+        t0 = time.monotonic()
+        active_mode = mode or self.mode
+        try:
+            lines, sys_ops = plan_shortcut(sc, platform=self.platform)
+            err = None
+            if lines:
+                b = self.brain(decider=decider, model=NoModel())
+                await b.raw(lines, stop_on_error=True)
+                failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
+                if failed:
+                    err = str(failed[0].extra.get("error") or failed[0].extra.get("verdict") or "denied")[:120]
+            if err is None and sys_ops and active_mode != "dry-run":
+                runner = getattr(self, "system_runner", run_system_control)
+                for action, val in sys_ops:
+                    s_ok, s_err = await asyncio.to_thread(runner, action, val)
+                    if not s_ok:
+                        err = str(s_err or "system_failed")
+                        break
+            ms = round((time.monotonic() - t0) * 1000)
+            log(f"route=shortcut kind={sc.name.lower().replace(' ', '_')} ok={err is None} elapsed_ms={ms} err={err or 'none'}")
+            if err is None:
+                self.tasks.note(f"shortcut: {sc.name} (ok)", t.id)
+            else:
+                self.stopped.add(t.id)
+                self.tasks.note(f"shortcut failed: {err}", t.id)
+                await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {err}"[:300])
+        except asyncio.CancelledError:
+            await self._cancelled_job(t)
+            raise
+        except Exception as exc:
+            await self.task_crashed(t, exc)
+        self.tasks.done(t.id)
+        self.current = None
+        await self.publish_tasks()
+
+    def start_general(self, text: str, kind: str, payload, mode=None, decider=None, user=False):
+        self.mode = mode or self.mode
+        t = self.tasks.add(text, activate=True)
+        if user:
+            self.user_tasks.add(t.id)
+        self.stopped.discard(t.id)
+        self.asked.discard(t.id)
+        self.current = t.id
+        self.job = asyncio.create_task(self.run_general(t, kind, payload, mode, decider))
+        return self.describe(t)
+
+    async def run_general(self, t, kind: str, payload, mode=None, decider=None):
+        from ..mac_general import is_destructive_menu_path, run_file_action, run_menu_action, run_window_action
+
+        t0 = time.monotonic()
+        active_mode = mode or self.mode
+        try:
+            err = None
+            note = ""
+            if active_mode == "dry-run":
+                note = f"{kind} (dry-run)"
+            elif kind == "menu":
+                approved = False
+                if is_destructive_menu_path(payload):
+                    approved = await self.ask_user_confirm(f"Click destructive menu item {' > '.join(payload)}?")
+                    if not approved:
+                        err = "confirm_required:destructive_menu"
+                if err is None:
+                    ok, m_err = await asyncio.to_thread(run_menu_action, payload, confirmed=approved)
+                    err = None if ok else (m_err or "menu_failed")
+                    note = f"menu {' > '.join(payload)} (ok)"
+            elif kind == "window":
+                approved = False
+                if payload.destructive:
+                    approved = await self.ask_user_confirm(f"Run window action {payload.action}?")
+                    if not approved:
+                        err = f"confirm_required:{payload.action}"
+                if err is None:
+                    ok, w_err, press_line = await asyncio.to_thread(run_window_action, payload, confirmed=approved)
+                    if ok and press_line:
+                        b = self.brain(decider=decider, model=NoModel())
+                        await b.raw([press_line], stop_on_error=True)
+                        failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
+                        err = str(failed[0].extra.get("error") or failed[0].extra.get("verdict") or "denied")[:120] if failed else None
+                    elif not ok:
+                        err = w_err or "window_failed"
+                    note = f"window {payload.action} (ok)"
+            elif kind == "file":
+                approved = False
+                if payload.destructive:
+                    approved = await self.ask_user_confirm(f"Confirm file action {payload.op} on {payload.name}?")
+                    if not approved:
+                        err = f"confirm_required:{payload.op}"
+                if err is None:
+                    ok, f_err, hits = await asyncio.to_thread(run_file_action, payload, confirmed=approved)
+                    err = None if ok else (f_err or "file_failed")
+                    note = f"file {payload.op}: {len(hits)} match(es)"
+            ms = round((time.monotonic() - t0) * 1000)
+            log(f"route={kind} kind={kind} ok={err is None} elapsed_ms={ms} err={err or 'none'}")
+            if err is None:
+                self.tasks.note(note, t.id)
+            else:
+                self.stopped.add(t.id)
+                self.tasks.note(f"{kind} failed: {err}", t.id)
+                await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {err}"[:300])
+        except asyncio.CancelledError:
+            await self._cancelled_job(t)
+            raise
+        except Exception as exc:
+            await self.task_crashed(t, exc)
+        self.tasks.done(t.id)
+        self.current = None
+        await self.publish_tasks()
+
     async def try_ax_click(self, text: str, *, mode: str | None = None, decider=None) -> tuple[bool, str | None, int]:
         """Try resolving `click/tap/press/focus <label>` via fresh AX controls before vision.
 
@@ -1234,6 +1377,20 @@ class Session:
         # A task re-activated from the list or sent to a named provider is
         # always planned by the model.
         if routine is None and key is None and provider is None:
+            active_mode = mode or self.mode
+            if active_mode != "guide":
+                from ..mac_general import parse_file_command, parse_menu_command, parse_window_command
+                from ..user_shortcuts import match_shortcut
+
+                if active_mode in ("drive", "background", "dry-run"):
+                    if sc := match_shortcut(text):
+                        return self.start_shortcut(text, sc, mode, decider, user=user)
+                    if menu_path := parse_menu_command(text):
+                        return self.start_general(text, "menu", menu_path, mode, decider, user=user)
+                    if win_act := parse_window_command(text):
+                        return self.start_general(text, "window", win_act, mode, decider, user=user)
+                    if file_act := parse_file_command(text):
+                        return self.start_general(text, "file", file_act, mode, decider, user=user)
             # Browser shortcuts need the app input goes to: the target, else
             # the app the client reports in front (None when it does not say).
             front = self.state.get("frontmost_app")
@@ -1246,7 +1403,6 @@ class Session:
             # Fast Accessibility click path before falling through to multi-turn vision.
             from ..mac_control import parse_ax_click
 
-            active_mode = mode or self.mode
             if active_mode in ("drive", "background") and "ax.query" in self.capabilities and parse_ax_click(text):
                 self.require_key(provider or self.cfg.provider)
                 return self.start_ax_click(text, mode, decider, user=user)
