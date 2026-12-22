@@ -15,6 +15,7 @@ the screen; its function calls become Freefall line commands.
 from __future__ import annotations
 
 import asyncio
+from asyncio import to_thread as _to_thread
 import json
 import re
 import sys
@@ -43,7 +44,7 @@ def _log(msg: str) -> None:
 
 LIVE_PROMPT = f"""You are Freefall, a whole-Mac voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
 
-Act with tools immediately whenever the request asks to open/switch any app, visit a site, search, type/dictate text, press shortcuts, scroll, click, control volume/media, or navigate — NEVER answer verbally ("Sure, opening...") without calling a tool first. Harmless steps need no permission. Keep spoken replies to a few words and never read out coordinates.
+Act with tools immediately whenever the request asks to open/switch any app, visit a site, search, type/dictate text, press shortcuts, scroll, click, control volume/media, or navigate — NEVER answer verbally ("Sure, opening...") without calling a tool first. Harmless steps need no permission. Keep spoken replies to one short natural sentence (under ~12 words when confirming an action) and never read out coordinates.
 
 Tools:
 - act(lines): run Freefall command lines in order, one per item:
@@ -382,10 +383,81 @@ class LiveAgent:
         self._recent_open_lines: list[tuple[float, str]] = []
         self._turn_executed_sigs: set[tuple[str, ...]] = set()
         self._instant_checked_utterance = False
+        # Per-turn streaming audio telemetry (redacted, metadata only).
+        self._audio_turn_id = 0
+        self._audio_chunks = 0
+        self._audio_bytes = 0
+        self._audio_last_t: float | None = None
+        self._audio_dt_ms: list[float] = []
+        self._last_frontmost_app: str | None = None
+
+    # ---------------------------------------------------------------- context & telemetry
+    def _frontmost_app(self) -> str | None:
+        state = getattr(self.s, "state", None)
+        if not isinstance(state, dict):
+            return None
+        front = state.get("frontmost_app")
+        if isinstance(front, str) and front.strip():
+            return front.strip()
+        return None
+
+    def _context_suffix(self) -> str:
+        parts = []
+        mode = getattr(self.s, "mode", None)
+        if isinstance(mode, str) and mode.strip():
+            parts.append(f"mode={mode.strip()}")
+        front = self._frontmost_app()
+        if front:
+            parts.append(f"frontmost={front}")
+        return f"\n\n[Freefall context] {' '.join(parts)}" if parts else ""
+
+    def _record_audio_chunk(self, nbytes: int) -> None:
+        now_m = time.monotonic()
+        chunks = getattr(self, "_audio_chunks", 0)
+        if chunks == 0:
+            self._audio_turn_id = getattr(self, "_audio_turn_id", 0) + 1
+            self._audio_bytes = 0
+            self._audio_dt_ms = []
+            self._audio_last_t = now_m
+        else:
+            last_t = getattr(self, "_audio_last_t", None)
+            if last_t is not None:
+                dt_list = getattr(self, "_audio_dt_ms", None)
+                if dt_list is None:
+                    dt_list = []
+                    self._audio_dt_ms = dt_list
+                if len(dt_list) < 512:
+                    dt_list.append(max(0.0, (now_m - last_t) * 1000.0))
+            self._audio_last_t = now_m
+        self._audio_chunks = chunks + 1
+        self._audio_bytes = getattr(self, "_audio_bytes", 0) + int(nbytes)
+
+    def _emit_audio_stats_and_reset(self, reason: str) -> None:
+        chunks = getattr(self, "_audio_chunks", 0)
+        if chunks > 0:
+            dts = sorted(getattr(self, "_audio_dt_ms", None) or [])
+            if dts:
+                p50 = round(dts[len(dts) // 2], 1)
+                p95 = round(dts[min(len(dts) - 1, int((len(dts) - 1) * 0.95))], 1)
+                mx = round(dts[-1], 1)
+            else:
+                p50 = p95 = mx = 0.0
+            tid = getattr(self, "_audio_turn_id", 0)
+            nbytes = getattr(self, "_audio_bytes", 0)
+            _log(
+                f"audio_stats turn={tid} chunks={chunks} bytes={nbytes} "
+                f"dt_p50_ms={p50} dt_p95_ms={p95} dt_max_ms={mx} "
+                f"prebuf_ms=240 rate_in={OUT_RATE} rate_out=48000 reason={reason}"
+            )
+        self._audio_chunks = 0
+        self._audio_bytes = 0
+        self._audio_last_t = None
+        self._audio_dt_ms = []
 
     # ---------------------------------------------------------------- lifecycle
     async def start(self) -> None:
-        await self.backend.connect(LIVE_PROMPT, TOOLS)
+        self._last_frontmost_app = self._frontmost_app()
+        await self.backend.connect(LIVE_PROMPT + self._context_suffix(), TOOLS)
         self.metrics.started_t = self.s.clock.now()
         self.loops = [
             asyncio.create_task(self._events()),
@@ -474,22 +546,30 @@ class LiveAgent:
                 self.metrics.frames_skipped += 1
                 continue
             try:
-                with Image.open(BytesIO(f.jpeg)) as im:
-                    img = im.convert("RGB")
+                decoded = await _to_thread(self._decode_and_diff, f.jpeg, prev)
             except Exception:
                 continue
-            frac, box = diff_box(prev, img)
+            if decoded is None:
+                continue
+            img, frac, box = decoded
             if box is None:
                 self.metrics.frames_skipped += 1
                 continue
             send, note = f, ""
             if self.backend.prefers_crops and prev is not None and frac < self.crop_below:
-                send, note = self._crop(f, img, box)
+                send, note = await _to_thread(self._crop, f, img, box)
                 self.metrics.crops_sent += 1
             if await self.backend.send_frame(send, note):
                 self.metrics.frames_sent += 1
                 last_sent = time.monotonic()
                 prev = img
+
+    @staticmethod
+    def _decode_and_diff(jpeg: bytes, prev: Image.Image | None):
+        with Image.open(BytesIO(jpeg)) as im:
+            img = im.convert("RGB")
+        frac, box = diff_box(prev, img)
+        return img, frac, box
 
     def _crop(self, f: Frame, img: Image.Image, box) -> tuple[Frame, str]:
         x0, y0, x1, y1 = box
@@ -582,6 +662,7 @@ class LiveAgent:
         elif ev.kind == "audio_out":
             if self.speak and not self.heard_stop:
                 self._finalize_user_text("audio_out")
+                self._record_audio_chunk(len(ev.audio))
                 now = s.clock.now()
                 self.playing_until = max(now, self.playing_until) + len(ev.audio) / 2 / OUT_RATE
                 await s.emit_media(3, ev.audio)
@@ -599,6 +680,8 @@ class LiveAgent:
             await s.emit("live.activity", who="user", active=ev.active)
         elif ev.kind == "interrupted":
             # Discard the partial reply before either turn_complete or the next reply arrives.
+            if getattr(self, "_audio_chunks", 0) > 0:
+                self._emit_audio_stats_and_reset("interrupted")
             self.agent_text = ""
             self.playing_until = NOT_PLAYING
             self.metrics.interrupts += 1
@@ -608,11 +691,23 @@ class LiveAgent:
             if self.agent_text.strip():
                 self.trace.append({"t": round(s.clock.now(), 3), "agent": self.agent_text[-200:]})
                 await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=True)
+            if getattr(self, "_audio_chunks", 0) > 0:
+                self._emit_audio_stats_and_reset("turn_complete")
+                await s.emit("live.activity", who="agent", active=False, audio_end=True)
             self.agent_text = ""
             self.user_text = ""
             self._instant_checked_utterance = False
             self._turn_executed_sigs.clear()
             self.denials = 0
+            cur_front = self._frontmost_app()
+            prev_front = getattr(self, "_last_frontmost_app", None)
+            if cur_front and prev_front is not None and cur_front != prev_front and not self.duplex:
+                self._last_frontmost_app = cur_front
+                t = asyncio.create_task(self._send_note(f"[Freefall context] frontmost={cur_front}"))
+                self.tasks.add(t)
+                t.add_done_callback(self.tasks.discard)
+            elif cur_front:
+                self._last_frontmost_app = cur_front
         elif ev.kind == "usage" and ev.usage:
             self.metrics.usage.add(ev.usage)
         elif ev.kind == "error":
@@ -677,12 +772,12 @@ class LiveAgent:
         except Exception as exc:
             self.metrics.errors.append(f"hybrid note: {exc}"[:200])
 
-    def _classify_utterance(self, text: str) -> str:
+    def _match_utterance(self, text: str) -> tuple[str, instant.Intent | None]:
         cleaned = (text or "").strip()
         if not cleaned:
-            return "none"
+            return "none", None
         if self._has_pending_confirm() and parse_voice_confirm(cleaned) is not None:
-            return "confirm"
+            return "confirm", None
         s = self.s
         front = getattr(s, "state", {}).get("frontmost_app") if isinstance(getattr(s, "state", None), dict) else None
         app = getattr(s, "target_app", None) or (front if isinstance(front, str) else None)
@@ -694,10 +789,14 @@ class LiveAgent:
             app=app,
         )
         if intent is not None:
-            return intent.kind
+            return intent.kind, intent
         if parse_ax_click(cleaned):
-            return "ax_click"
-        return "none"
+            return "ax_click", None
+        return "none", None
+
+    def _classify_utterance(self, text: str) -> str:
+        kind, _ = self._match_utterance(text)
+        return kind
 
     def _prune_recent_opens(self, now: float) -> None:
         recent = getattr(self, "_recent_open_lines", None)
@@ -738,12 +837,14 @@ class LiveAgent:
         cleaned = (self.user_text or "").strip()
         if not cleaned:
             return
-        match_kind = self._classify_utterance(cleaned)
+        # Mark checked unconditionally so subsequent streaming audio_out chunks
+        # never re-classify or spam brain.log when match=none.
+        self._instant_checked_utterance = True
+        match_kind, intent = self._match_utterance(cleaned)
         _log(f"live_tx_in final=True chars={len(cleaned)} match={match_kind} via={via}")
         if self._maybe_answer_confirm(cleaned):
-            self._instant_checked_utterance = True
             return
-        self._schedule_hybrid_instant(cleaned)
+        self._dispatch_hybrid_instant(cleaned, intent)
 
     async def _finalize_user_text_async(self, via: str) -> None:
         if self._instant_checked_utterance or self.heard_stop or self.closed:
@@ -751,16 +852,15 @@ class LiveAgent:
         cleaned = (self.user_text or "").strip()
         if not cleaned:
             return
-        match_kind = self._classify_utterance(cleaned)
+        self._instant_checked_utterance = True
+        match_kind, intent = self._match_utterance(cleaned)
         _log(f"live_tx_in final=True chars={len(cleaned)} match={match_kind} via={via}")
         if self._maybe_answer_confirm(cleaned):
-            self._instant_checked_utterance = True
             return
         if self.duplex and is_stop(cleaned):
-            self._instant_checked_utterance = True
             await self._spoken_stop()
             return
-        self._schedule_hybrid_instant(cleaned)
+        self._dispatch_hybrid_instant(cleaned, intent)
 
     def _schedule_hybrid_instant(self, text: str) -> None:
         if self._instant_checked_utterance or self.heard_stop or self.closed:
@@ -768,31 +868,25 @@ class LiveAgent:
         cleaned = (text or "").strip()
         if not cleaned:
             return
+        self._instant_checked_utterance = True
+        _, intent = self._match_utterance(cleaned)
+        self._dispatch_hybrid_instant(cleaned, intent)
+
+    def _dispatch_hybrid_instant(self, cleaned: str, intent: instant.Intent | None) -> None:
         s = self.s
         if getattr(s, "mode", None) == "guide" or is_stop(cleaned):
             return
-        front = getattr(s, "state", {}).get("frontmost_app") if isinstance(getattr(s, "state", None), dict) else None
-        app = getattr(s, "target_app", None) or (front if isinstance(front, str) else None)
-        intent = instant.match(
-            cleaned,
-            last_scroll=getattr(s, "last_scroll", None),
-            now=s.clock.now(),
-            platform=getattr(s, "platform", None),
-            app=app,
-        )
         if intent is not None:
             allowed = intent.kind in ("open", "scroll", "type", "macro", "system") or (
                 intent.kind == "press" and (intent.keys in HYBRID_TAB_KEYS or len(intent.keys) >= 1)
             )
             if not allowed:
                 return
-            self._instant_checked_utterance = True
             task = asyncio.create_task(self._run_hybrid_instant(cleaned, intent))
             self.tasks.add(task)
             task.add_done_callback(self.tasks.discard)
             return
         if parse_ax_click(cleaned) and getattr(s, "try_ax_click", None) is not None:
-            self._instant_checked_utterance = True
             task = asyncio.create_task(self._run_hybrid_ax_click(cleaned))
             self.tasks.add(task)
             task.add_done_callback(self.tasks.discard)

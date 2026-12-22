@@ -412,3 +412,116 @@ def test_step3_live_turn_finalization_denial_latch_syntax_and_log_masking(capsys
     assert "via=model_turn" in captured.err
     assert "via=tool_call" in captured.err
     assert "sensitive phrase" not in captured.err
+
+
+def test_audio_out_match_none_finalizes_once_and_emits_audio_end(capsys):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from freefall.live.agent import LiveAgent
+    from freefall.live.base import LiveEvent
+
+    class Clock:
+        def __init__(self):
+            self.t = 50.0
+
+        def now(self):
+            return self.t
+
+    emitted = []
+
+    class FakeSession:
+        def __init__(self):
+            self.clock = Clock()
+            self.mode = "drive"
+            self.platform = "macos"
+            self.state = {"frontmost_app": "Notes"}
+            self.target_app = None
+            self.last_scroll = None
+            self.ring = SimpleNamespace(newest=lambda: SimpleNamespace(width=1280, height=800))
+            self.emit_media = AsyncMock()
+
+        @contextmanager
+        def live_turn(self):
+            yield True
+
+        async def emit(self, kind, **data):
+            emitted.append((kind, data))
+
+    async def run():
+        s = FakeSession()
+        backend = SimpleNamespace(
+            full_duplex=False,
+            connect=AsyncMock(),
+            send_text=AsyncMock(),
+            send_tool_result=AsyncMock(),
+            close=AsyncMock(),
+        )
+        agent = LiveAgent(s, backend, None, None, speak=True)
+        agent._last_frontmost_app = "Notes"
+
+        # Conversational query (match=none) followed by 10 streaming audio_out chunks.
+        await agent._on_event(LiveEvent("transcript_in", text="who are you", final=False))
+        for _ in range(10):
+            await agent._on_event(LiveEvent("audio_out", audio=b"\x01\x00" * 480))
+        await agent._on_event(LiveEvent("turn_complete"))
+        await asyncio.gather(*list(agent.tasks))
+
+        # Switching frontmost app on the next turn sends one compact context note.
+        s.state["frontmost_app"] = "Antigravity"
+        await agent._on_event(LiveEvent("turn_complete"))
+        await asyncio.gather(*list(agent.tasks))
+        assert backend.send_text.await_count == 1
+        assert "frontmost=Antigravity" in backend.send_text.await_args.args[0]
+
+    asyncio.run(run())
+    captured = capsys.readouterr()
+    tx_lines = [line for line in captured.err.splitlines() if "live_tx_in final=True" in line]
+    assert len(tx_lines) == 1
+    assert "match=none" in tx_lines[0]
+    assert "who are you" not in captured.err
+    assert "audio_stats turn=1 chunks=10 bytes=9600" in captured.err
+    assert ("live.activity", {"who": "agent", "active": False, "audio_end": True}) in emitted
+
+
+def test_context_prompt_and_raw_no_frame_message():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from freefall.live.agent import LiveAgent
+    from freefall.server.dispatch import SessionBrain
+
+    async def run():
+        s = SimpleNamespace(
+            clock=SimpleNamespace(now=lambda: 1.0),
+            mode="drive",
+            state={"frontmost_app": "Notes"},
+            ring=SimpleNamespace(newest=lambda: None),
+        )
+        backend = SimpleNamespace(full_duplex=False, connect=AsyncMock(), close=AsyncMock())
+        agent = LiveAgent(s, backend, None, None)
+        agent.loops = []
+        system = None
+
+        async def capture_connect(sys_prompt, tools):
+            nonlocal system
+            system = sys_prompt
+
+        backend.connect.side_effect = capture_connect
+        agent._last_frontmost_app = agent._frontmost_app()
+        await backend.connect("base" + agent._context_suffix(), [])
+        assert "[Freefall context] mode=drive frontmost=Notes" in system
+
+        # SessionBrain.raw explains Screen Recording clearly when no frame exists.
+        brain = SessionBrain.__new__(SessionBrain)
+        brain.ring = SimpleNamespace(newest=lambda: None)
+        try:
+            await brain.raw(['open "Notes"'])
+        except ValueError as exc:
+            assert "Privacy & Security → Screen & System Audio Recording" in str(exc)
+        else:
+            raise AssertionError("expected ValueError when no frame is present")
+
+    asyncio.run(run())
+    assert instant.match("open antigravity", platform="macos") is not None

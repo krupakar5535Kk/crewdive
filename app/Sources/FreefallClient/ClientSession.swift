@@ -122,7 +122,21 @@ public final class ClientSession {
     public var confirmCountdown: Double
     /// Live voice playback, copied from `config` so turning spoken replies off
     /// in Settings silences the session that is already open.
-    public var speakLive: Bool { didSet { if oldValue, !speakLive { voice.flush() } } }
+    public var speakLive: Bool {
+        didSet {
+            syncVoiceAllowed()
+            if oldValue, !speakLive { voice.flush() }
+        }
+    }
+    private let voiceAllowedLock = NSLock()
+    private var _voiceAllowed = false
+    var voiceAllowed: Bool {
+        voiceAllowedLock.withLock { _voiceAllowed }
+    }
+    func syncVoiceAllowed() {
+        let allowed = mayTalk && speakLive && !stopped
+        voiceAllowedLock.withLock { _voiceAllowed = allowed }
+    }
     public var events = SessionEvents()
     public let clock = SessionClock()
     public let executor: Executor
@@ -237,6 +251,7 @@ public final class ClientSession {
         }
         simulation.targetBrowser = browser
         if let s = config.speech { setSpeech(s, key: config.speechKey) }
+        syncVoiceAllowed()
     }
 
     /// Swap the voice (Settings > Voice changed): stops the old one first.
@@ -275,6 +290,10 @@ public final class ClientSession {
         KeyboardLayout.shared.warmUp()
         connection.onOpen = { [weak self] in self?.opened() }
         connection.onEvent = { [weak self] in self?.handle($0) }
+        connection.onVoiceMedia = { [weak self] m in
+            guard let self, m.kind == .voice, self.voiceAllowed else { return }
+            self.voice.play(m.payload)
+        }
         connection.onMedia = { [weak self] m in
             guard let self, self.mayTalk, m.kind == .voice, self.speakLive, !self.stopped else { return }
             self.voice.play(m.payload)
@@ -320,7 +339,11 @@ public final class ClientSession {
 
     public func close() {
         stopped = true
+        syncVoiceAllowed()
+        voice.stop()
         connection.onEvent = nil
+        connection.onVoiceMedia = nil
+        connection.onMedia = nil
         connection.onOpen = nil
         connection.onClose = nil
         halt(nack: nil)
@@ -383,6 +406,7 @@ public final class ClientSession {
             }
         }
         brainVerified = true
+        syncVoiceAllowed()
         if config.captureEnabled {
             startCapture()
         } else if config.blankFrames {
@@ -503,6 +527,7 @@ public final class ClientSession {
 
     public func resumeInput() {
         stopped = false
+        syncVoiceAllowed()
         tap?.resetKillSwitch()
     }
 
@@ -964,7 +989,11 @@ public final class ClientSession {
             }
         case EventType.liveActivity:
             if let a = try? env.payload(LiveActivity.self) {
-                if a.interrupted == true { voice.flush() }
+                if a.interrupted == true {
+                    voice.flush()
+                } else if a.who == "agent", !a.active, a.audio_end == true {
+                    voice.endTurn()
+                }
                 if a.who == "user", a.active, !busy { overlay?.model.set(state: .listening) }
                 events.liveActivity(a)
             }
@@ -1358,12 +1387,14 @@ public final class ClientSession {
         case .killAll:
             halt(nack: .escape)
             stopped = true
+            syncVoiceAllowed()
             overlay?.model.set(state: .paused, text: "Stopped")
         }
     }
 
     public func userStop() {
         stopped = true
+        syncVoiceAllowed()
         halt(nack: .escape)
     }
 

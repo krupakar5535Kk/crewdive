@@ -525,49 +525,19 @@ class Session:
         except Exception as exc:
             log(f"provider warm-up skipped: {type(exc).__name__}")
 
-    def media(self, msg):
-        kind, ts, seq = HEADER.unpack_from(msg)
-        if not math.isfinite(ts) or ts < 0:
-            raise ValueError("invalid timestamp")
-        payload = msg[HEADER.size :]
-        if kind == 2 and self.live is not None:
-            if len(payload) % 2:
-                raise ValueError("invalid PCM16")
-            self.live.feed_audio(payload)
-            return
-        if kind == 2:
-            if len(payload) % 2:
-                self.drop_audio()
-                raise ValueError("invalid PCM16")
-            if self.audio_overflow:
-                return  # past the cap: dropped until input.audio.end, which says so
-            if len(self.audio) + len(payload) > 24000 * 2 * MAX_TALK_S:
-                # Not an invalid event: the user just talked long. Nothing of
-                # this recording is transcribed or sent anywhere.
-                self.drop_audio()
-                self.audio_overflow = True
-                return
-            self.audio.extend(payload)
-            self.feed_early(payload)
-            return
-        if kind != 1 or (self.ring.newest() and seq <= self.ring.seq):
-            raise ValueError("invalid frame kind or sequence")
-        # An exact heartbeat can share the last accepted JPEG and its decoded
-        # dimensions. The privacy mask and observation time can still change.
-        payload = bytes(payload)
-        previous = self._validated_jpeg
-        if previous is not None and payload == previous[0]:
-            payload, w, h = previous
-        else:
-            try:
-                image = Image.open(BytesIO(payload), formats=["JPEG"])
-            except Image.DecompressionBombError as exc:
-                raise ValueError("frame too large") from exc
-            with image as im:
-                if im.width * im.height > 16000000:
-                    raise ValueError("frame too large")
-                im.load()
-                w, h = im.size
+    @staticmethod
+    def _decode_jpeg_size(payload: bytes) -> tuple[int, int]:
+        try:
+            image = Image.open(BytesIO(payload), formats=["JPEG"])
+        except Image.DecompressionBombError as exc:
+            raise ValueError("frame too large") from exc
+        with image as im:
+            if im.width * im.height > 16000000:
+                raise ValueError("frame too large")
+            im.load()
+            return im.size
+
+    def _finish_frame(self, ts: float, seq: int, payload: bytes, w: int, h: int) -> None:
         if self.frame_guard is not None and not self.frame_guard(payload):
             # Dropped before the ring, so no model ever sees it. A tripped
             # guard ends Live and any task at once; a frame of a new size
@@ -602,6 +572,61 @@ class Session:
             ),
             seq=seq,
         )
+
+    def _parse_media_header(self, msg):
+        kind, ts, seq = HEADER.unpack_from(msg)
+        if not math.isfinite(ts) or ts < 0:
+            raise ValueError("invalid timestamp")
+        return kind, ts, seq, msg[HEADER.size :]
+
+    def media(self, msg):
+        kind, ts, seq, payload = self._parse_media_header(msg)
+        if kind == 2 and self.live is not None:
+            if len(payload) % 2:
+                raise ValueError("invalid PCM16")
+            self.live.feed_audio(payload)
+            return
+        if kind == 2:
+            if len(payload) % 2:
+                self.drop_audio()
+                raise ValueError("invalid PCM16")
+            if self.audio_overflow:
+                return  # past the cap: dropped until input.audio.end, which says so
+            if len(self.audio) + len(payload) > 24000 * 2 * MAX_TALK_S:
+                # Not an invalid event: the user just talked long. Nothing of
+                # this recording is transcribed or sent anywhere.
+                self.drop_audio()
+                self.audio_overflow = True
+                return
+            self.audio.extend(payload)
+            self.feed_early(payload)
+            return
+        if kind != 1 or (self.ring.newest() and seq <= self.ring.seq):
+            raise ValueError("invalid frame kind or sequence")
+        # An exact heartbeat can share the last accepted JPEG and its decoded
+        # dimensions. The privacy mask and observation time can still change.
+        payload = bytes(payload)
+        previous = self._validated_jpeg
+        if previous is not None and payload == previous[0]:
+            payload, w, h = previous
+        else:
+            w, h = self._decode_jpeg_size(payload)
+        self._finish_frame(ts, seq, payload, w, h)
+
+    async def media_async(self, msg):
+        kind, ts, seq, payload = self._parse_media_header(msg)
+        if kind == 2:
+            self.media(msg)
+            return
+        if kind != 1 or (self.ring.newest() and seq <= self.ring.seq):
+            raise ValueError("invalid frame kind or sequence")
+        payload = bytes(payload)
+        previous = self._validated_jpeg
+        if previous is not None and payload == previous[0]:
+            payload, w, h = previous
+        else:
+            w, h = await asyncio.to_thread(self._decode_jpeg_size, payload)
+        self._finish_frame(ts, seq, payload, w, h)
 
     def guard_tripped(self):
         return self.frame_guard is not None and bool(self.frame_guard.tripped)
@@ -732,7 +757,7 @@ class Session:
 
     async def receive(self, msg):
         if isinstance(msg, bytes):
-            self.media(msg)
+            await self.media_async(msg)
             return
         event = json.loads(msg)
         d = event["data"]

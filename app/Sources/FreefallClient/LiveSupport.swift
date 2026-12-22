@@ -196,103 +196,471 @@ extension String {
     var nilIfEmpty: String? { isEmpty ? nil : self }
 }
 
-/// Plays the live agent's voice (PCM16 24 kHz mono chunks) as it streams in,
-/// with a ~100 ms jitter pre-buffer so minor network/CPU jitter doesn't stutter.
-public final class VoicePlayer {
-    public static let prebufferBytes = 4_800  // 100 ms @ 24 kHz, mono Int16LE
-    let engine = AVAudioEngine()
-    let node = AVAudioPlayerNode()
-    let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false)!
-    var started = false
-    var primed = false
-    var prebuffer = Data()
-    var flushWork: DispatchWorkItem?
-    public var onLevel: ((Double) -> Void)?
+/// Lock-safe, allocation-free-on-render Float32 jitter ring buffer for Live TTS playback.
+/// Stores owned Float32 samples resampled once on enqueue from `inputRate` (24 kHz) to
+/// `outputRate` (live hardware rate, e.g. 48 kHz).
+public final class PCMJitterRingBuffer: @unchecked Sendable {
+    public struct Stats: Equatable, Sendable {
+        public let chunks: Int
+        public let bytes: Int
+        public let underruns: Int
+        public let flushes: Int
+        public let prebufMs: Int
+        public let bufferedMs: Int
+        public let rateIn: Int
+        public let rateOut: Int
+        public let droppedStale: Int
+        public let playing: Bool
+    }
 
-    public init() {}
+    public static let basePrebufferMs = 240.0
+    public static let maxPrebufferMs = 450.0
+    public static let rebufferHysteresisMs = 180.0
+    public static let fadeMs = 6.0
 
-    public func play(_ pcm: Data) {
-        guard pcm.count >= 2 else { return }
-        if !primed {
-            prebuffer.append(pcm)
-            if prebuffer.count < Self.prebufferBytes {
-                scheduleShortFlush()
-                return
-            }
-            cancelShortFlush()
-            let batch = prebuffer
-            prebuffer.removeAll(keepingCapacity: true)
-            primed = true
-            schedulePCM(batch)
+    private var lock = os_unfair_lock()
+    private var storage: [Float]
+    private var readIdx = 0
+    private var writeIdx = 0
+    private var count = 0
+
+    private let inputRate: Double
+    private var outputRate: Double
+    private let capacitySeconds: Double
+    private var targetPrebufferMs: Double = PCMJitterRingBuffer.basePrebufferMs
+    private var playing = false
+    private var turnEnded = false
+    private var lastSample: Float = 0
+    private var fadeOutRemaining = 0
+    private var fadeOutTotal = 0
+    private var fadeInRemaining = 0
+    private var fadeInTotal = 0
+
+    private var lastEnqueueTime: Double?
+    private var interArrivalMs: [Double] = []
+    private var generation: UInt64 = 0
+
+    private var chunks = 0
+    private var bytes = 0
+    private var underruns = 0
+    private var flushes = 0
+    private var droppedStale = 0
+
+    public init(inputRate: Double = 24_000, outputRate: Double = 48_000, capacitySeconds: Double = 12.0) {
+        self.inputRate = max(8_000, inputRate)
+        self.outputRate = max(8_000, outputRate)
+        self.capacitySeconds = max(2.0, capacitySeconds)
+        let cap = max(4_096, Int(self.outputRate * self.capacitySeconds))
+        self.storage = [Float](repeating: 0, count: cap)
+        self.fadeOutTotal = max(1, Int(self.outputRate * Self.fadeMs / 1000.0))
+        self.fadeInTotal = max(1, Int(self.outputRate * Self.fadeMs / 1000.0))
+    }
+
+    public func currentGeneration() -> UInt64 {
+        os_unfair_lock_lock(&lock)
+        let g = generation
+        os_unfair_lock_unlock(&lock)
+        return g
+    }
+
+    public func updateOutputRate(_ newRate: Double) {
+        let rate = max(8_000, newRate)
+        os_unfair_lock_lock(&lock)
+        guard abs(rate - outputRate) > 1.0 else {
+            os_unfair_lock_unlock(&lock)
             return
         }
-        schedulePCM(pcm)
-    }
-
-    private func scheduleShortFlush() {
-        flushWork?.cancel()
-        let item = DispatchWorkItem { [weak self] in
-            guard let self, !self.primed, !self.prebuffer.isEmpty else { return }
-            let batch = self.prebuffer
-            self.prebuffer.removeAll(keepingCapacity: true)
-            self.primed = true
-            self.schedulePCM(batch)
+        outputRate = rate
+        let hadBufferedAudio = count > 0 || playing
+        let cap = max(4_096, Int(outputRate * capacitySeconds))
+        storage = [Float](repeating: 0, count: cap)
+        readIdx = 0
+        writeIdx = 0
+        count = 0
+        playing = false
+        turnEnded = false
+        lastSample = 0
+        fadeOutRemaining = 0
+        fadeInRemaining = 0
+        fadeOutTotal = max(1, Int(outputRate * Self.fadeMs / 1000.0))
+        fadeInTotal = max(1, Int(outputRate * Self.fadeMs / 1000.0))
+        if hadBufferedAudio {
+            generation &+= 1
         }
-        flushWork = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(120), execute: item)
+        os_unfair_lock_unlock(&lock)
     }
 
-    private func cancelShortFlush() {
-        flushWork?.cancel()
-        flushWork = nil
-    }
+    /// Converts Int16LE mono PCM (`inputRate`) to owned Float32 samples at `outputRate`
+    /// and returns the RMS level in `0...1`. Never throws or touches @MainActor.
+    @discardableResult
+    public func enqueuePCM16(
+        _ pcm: Data,
+        expectedGeneration: UInt64? = nil,
+        now: Double = CACurrentMediaTime()
+    ) -> Double {
+        let nIn = pcm.count / 2
+        guard nIn > 0 else { return 0 }
 
-    private func schedulePCM(_ pcm: Data) {
-        let n = pcm.count / 2
-        guard n > 0, let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(n)) else { return }
-        buf.frameLength = AVAudioFrameCount(n)
-        let dst = buf.floatChannelData![0]
+        os_unfair_lock_lock(&lock)
+        if let exp = expectedGeneration, exp != generation {
+            droppedStale += 1
+            os_unfair_lock_unlock(&lock)
+            return 0
+        }
+        let outRate = outputRate
+        os_unfair_lock_unlock(&lock)
+
+        let ratio = outRate / inputRate
+        let nOut = max(1, Int((Double(nIn) * ratio).rounded()))
+        var decoded = [Float](repeating: 0, count: nIn)
         var sumSq = 0.0
         pcm.withUnsafeBytes { raw in
             guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
-            for i in 0..<n {
+            for i in 0..<nIn {
                 let lo = UInt16(base[i * 2])
                 let hi = UInt16(base[i * 2 + 1]) << 8
                 let sample = Float(Int16(bitPattern: lo | hi)) / 32768.0
-                dst[i] = sample
+                decoded[i] = sample
                 sumSq += Double(sample) * Double(sample)
             }
         }
-        let rms = (sumSq / Double(n)).squareRoot()
+        let rms = (sumSq / Double(nIn)).squareRoot()
         let level = rms > 0 ? min(1, max(0, (20 * log10(rms) + 50) / 50)) : 0
-        onLevel?(level)
-        if !started {
-            engine.attach(node)
-            engine.connect(node, to: engine.mainMixerNode, format: format)
-            do { try engine.start() } catch { return }
-            node.play()
-            started = true
+
+        // Linear-interpolated resample from inputRate -> outRate once per chunk off the render thread.
+        var resampled: [Float]
+        if abs(ratio - 1.0) < 0.001 {
+            resampled = decoded
+        } else {
+            resampled = [Float](repeating: 0, count: nOut)
+            let invRatio = inputRate / outRate
+            let maxIdx = nIn - 1
+            for i in 0..<nOut {
+                let pos = Double(i) * invRatio
+                let i0 = min(maxIdx, Int(pos))
+                let i1 = min(maxIdx, i0 + 1)
+                let frac = Float(pos - Double(i0))
+                resampled[i] = decoded[i0] + (decoded[i1] - decoded[i0]) * frac
+            }
         }
-        node.scheduleBuffer(buf)
+
+        os_unfair_lock_lock(&lock)
+        if let exp = expectedGeneration, exp != generation {
+            droppedStale += 1
+            os_unfair_lock_unlock(&lock)
+            return 0
+        }
+        // Adapt jitter pre-buffer gently using recent packet inter-arrival p95.
+        if let prevT = lastEnqueueTime {
+            let dtMs = max(0, (now - prevT) * 1000.0)
+            if dtMs > 1 && dtMs < 1_500 {
+                interArrivalMs.append(dtMs)
+                if interArrivalMs.count > 32 { interArrivalMs.removeFirst(interArrivalMs.count - 32) }
+                if interArrivalMs.count >= 6 {
+                    let sorted = interArrivalMs.sorted()
+                    let p95 = sorted[min(sorted.count - 1, Int(Double(sorted.count - 1) * 0.95))]
+                    if p95 > 140 {
+                        let want = min(Self.maxPrebufferMs, p95 + 100.0)
+                        targetPrebufferMs = min(Self.maxPrebufferMs, max(targetPrebufferMs, targetPrebufferMs * 0.6 + want * 0.4))
+                    } else if p95 < 80 {
+                        targetPrebufferMs = max(Self.basePrebufferMs, targetPrebufferMs * 0.9 + Self.basePrebufferMs * 0.1)
+                    }
+                }
+            }
+        }
+        lastEnqueueTime = now
+        turnEnded = false
+
+        let cap = storage.count
+        if resampled.count >= cap {
+            // Keep the newest tail if an absurdly huge chunk arrives.
+            let start = resampled.count - cap
+            for i in 0..<cap { storage[i] = resampled[start + i] }
+            readIdx = 0
+            writeIdx = 0
+            count = cap
+        } else {
+            let overflow = (count + resampled.count) - cap
+            if overflow > 0 {
+                readIdx = (readIdx + overflow) % cap
+                count -= overflow
+            }
+            for s in resampled {
+                storage[writeIdx] = s
+                writeIdx = (writeIdx + 1) % cap
+            }
+            count += resampled.count
+        }
+        chunks += 1
+        bytes += pcm.count
+        os_unfair_lock_unlock(&lock)
+        return level
+    }
+
+    /// Marks the end of the current spoken turn so any short tail (< prebuffer) drains smoothly.
+    public func endTurn() {
+        os_unfair_lock_lock(&lock)
+        turnEnded = true
+        lastEnqueueTime = nil
+        os_unfair_lock_unlock(&lock)
+    }
+
+    /// Immediate barge-in / stop / mute reset; invalidates stale in-flight chunks.
+    public func flush() {
+        os_unfair_lock_lock(&lock)
+        generation &+= 1
+        readIdx = 0
+        writeIdx = 0
+        count = 0
+        playing = false
+        turnEnded = false
+        lastEnqueueTime = nil
+        if abs(lastSample) > 0.0001 {
+            fadeOutRemaining = fadeOutTotal
+        } else {
+            fadeOutRemaining = 0
+        }
+        fadeInRemaining = 0
+        flushes += 1
+        os_unfair_lock_unlock(&lock)
+    }
+
+    /// Called by the real-time audio render callback. Zero heap allocations.
+    public func read(into dst: UnsafeMutablePointer<Float>, frameCount: Int) {
+        os_unfair_lock_lock(&lock)
+        let cap = storage.count
+        let prebufSamples = max(1, Int(outputRate * targetPrebufferMs / 1000.0))
+        let rebufSamples = min(prebufSamples, max(1, Int(outputRate * Self.rebufferHysteresisMs / 1000.0)))
+
+        for i in 0..<frameCount {
+            if fadeOutRemaining > 0 {
+                let gain = Float(fadeOutRemaining) / Float(max(1, fadeOutTotal))
+                dst[i] = lastSample * gain
+                fadeOutRemaining -= 1
+                if fadeOutRemaining == 0 { lastSample = 0 }
+                continue
+            }
+
+            if !playing {
+                let needed = underruns > 0 ? rebufSamples : prebufSamples
+                if count >= needed || (turnEnded && count > 0) {
+                    playing = true
+                    fadeInRemaining = fadeInTotal
+                } else {
+                    if turnEnded && count == 0 {
+                        turnEnded = false
+                    }
+                    dst[i] = 0
+                    continue
+                }
+            }
+
+            if count > 0 {
+                var s = storage[readIdx]
+                readIdx = (readIdx + 1) % cap
+                count -= 1
+                if fadeInRemaining > 0 {
+                    let done = fadeInTotal - fadeInRemaining + 1
+                    let gain = Float(done) / Float(max(1, fadeInTotal))
+                    s *= gain
+                    fadeInRemaining -= 1
+                }
+                lastSample = s
+                dst[i] = s
+            } else {
+                if turnEnded {
+                    playing = false
+                    turnEnded = false
+                    if abs(lastSample) > 0.0001 {
+                        fadeOutRemaining = fadeOutTotal
+                        let gain = Float(fadeOutRemaining) / Float(max(1, fadeOutTotal))
+                        dst[i] = lastSample * gain
+                        fadeOutRemaining -= 1
+                        if fadeOutRemaining == 0 { lastSample = 0 }
+                    } else {
+                        dst[i] = 0
+                    }
+                } else {
+                    // Genuine mid-stream underrun: linear fade-out + hysteresis re-buffer.
+                    underruns += 1
+                    playing = false
+                    if abs(lastSample) > 0.0001 {
+                        fadeOutRemaining = fadeOutTotal
+                        let gain = Float(fadeOutRemaining) / Float(max(1, fadeOutTotal))
+                        dst[i] = lastSample * gain
+                        fadeOutRemaining -= 1
+                        if fadeOutRemaining == 0 { lastSample = 0 }
+                    } else {
+                        dst[i] = 0
+                    }
+                }
+            }
+        }
+        os_unfair_lock_unlock(&lock)
+    }
+
+    public var isPlaying: Bool {
+        os_unfair_lock_lock(&lock)
+        let active = playing || count > 0
+        os_unfair_lock_unlock(&lock)
+        return active
+    }
+
+    public func snapshot() -> Stats {
+        os_unfair_lock_lock(&lock)
+        let st = Stats(
+            chunks: chunks,
+            bytes: bytes,
+            underruns: underruns,
+            flushes: flushes,
+            prebufMs: Int(targetPrebufferMs.rounded()),
+            bufferedMs: Int((Double(count) / outputRate * 1000.0).rounded()),
+            rateIn: Int(inputRate.rounded()),
+            rateOut: Int(outputRate.rounded()),
+            droppedStale: droppedStale,
+            playing: playing
+        )
+        os_unfair_lock_unlock(&lock)
+        return st
+    }
+}
+
+/// Plays the live agent's voice (PCM16 24 kHz mono chunks) through a continuous
+/// jitter-buffered `AVAudioSourceNode` off `@MainActor`.
+public final class VoicePlayer {
+    public static let inputSampleRate: Double = 24_000
+    private let decodeQueue = DispatchQueue(label: "ai.freefall.voice.decode", qos: .userInteractive)
+    private let stateLock = NSLock()
+    let engine = AVAudioEngine()
+    var sourceNode: AVAudioSourceNode?
+    let ring: PCMJitterRingBuffer
+    var started = false
+    var configObserver: NSObjectProtocol?
+    public var onLevel: ((Double) -> Void)?
+
+    public init() {
+        let initialOut = engine.outputNode.outputFormat(forBus: 0).sampleRate
+        self.ring = PCMJitterRingBuffer(
+            inputRate: Self.inputSampleRate,
+            outputRate: initialOut > 8_000 ? initialOut : 48_000
+        )
+        self.configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: nil
+        ) { [weak self] _ in
+            self?.handleConfigurationChange()
+        }
+    }
+
+    deinit {
+        if let obs = configObserver { NotificationCenter.default.removeObserver(obs) }
+    }
+
+    public var isPlaying: Bool { ring.isPlaying }
+
+    public func snapshot() -> PCMJitterRingBuffer.Stats { ring.snapshot() }
+
+    public func play(_ pcm: Data) {
+        guard pcm.count >= 2 else { return }
+        let gen = ring.currentGeneration()
+        decodeQueue.async { [weak self] in
+            guard let self else { return }
+            self.ensureStarted()
+            let level = self.ring.enqueuePCM16(pcm, expectedGeneration: gen)
+            if let cb = self.onLevel { cb(level) }
+        }
+    }
+
+    /// Signals end of the current spoken turn so a short tail drains smoothly.
+    public func endTurn() {
+        decodeQueue.async { [weak self] in
+            self?.ring.endTurn()
+        }
     }
 
     /// Barge-in / stop / mute: drop pre-buffer and queued audio immediately.
     public func flush() {
-        cancelShortFlush()
-        prebuffer.removeAll(keepingCapacity: true)
-        primed = false
-        guard started else { return }
-        node.stop()
-        node.play()
+        ring.flush()
     }
 
     public func stop() {
-        cancelShortFlush()
-        prebuffer.removeAll(keepingCapacity: true)
-        primed = false
+        ring.flush()
+        stateLock.lock()
+        defer { stateLock.unlock() }
         guard started else { return }
-        node.stop()
         engine.stop()
+        if let node = sourceNode {
+            engine.detach(node)
+            sourceNode = nil
+        }
         started = false
+    }
+
+    private func ensureStarted() {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard !started else {
+            if !engine.isRunning {
+                try? engine.start()
+            }
+            return
+        }
+        let outFmt = engine.outputNode.outputFormat(forBus: 0)
+        let rate = outFmt.sampleRate > 8_000 ? outFmt.sampleRate : 48_000
+        let channels = max(1, outFmt.channelCount)
+        ring.updateOutputRate(rate)
+        guard let renderFmt = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: rate,
+            channels: channels,
+            interleaved: false
+        ) else { return }
+        let ringRef = ring
+        let node = AVAudioSourceNode(format: renderFmt) { _, _, frameCount, audioBufferList -> OSStatus in
+            let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
+            let frames = Int(frameCount)
+            guard let first = abl.first, let ch0 = first.mData?.assumingMemoryBound(to: Float.self) else {
+                return noErr
+            }
+            ringRef.read(into: ch0, frameCount: frames)
+            if abl.count > 1 {
+                for idx in 1..<abl.count {
+                    if let other = abl[idx].mData?.assumingMemoryBound(to: Float.self) {
+                        other.update(from: ch0, count: frames)
+                    }
+                }
+            }
+            return noErr
+        }
+        engine.attach(node)
+        engine.connect(node, to: engine.mainMixerNode, format: renderFmt)
+        do {
+            try engine.start()
+            sourceNode = node
+            started = true
+        } catch {
+            engine.detach(node)
+        }
+    }
+
+    private func handleConfigurationChange() {
+        decodeQueue.async { [weak self] in
+            guard let self else { return }
+            self.stateLock.lock()
+            let wasStarted = self.started
+            if wasStarted {
+                self.engine.stop()
+                if let node = self.sourceNode {
+                    self.engine.detach(node)
+                    self.sourceNode = nil
+                }
+                self.started = false
+            }
+            self.stateLock.unlock()
+            if wasStarted {
+                self.ensureStarted()
+            }
+        }
     }
 }

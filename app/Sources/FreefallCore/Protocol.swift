@@ -240,6 +240,7 @@ public struct LiveActivity: Codable, Equatable, Sendable {
     public var who: String  // user | agent
     public var active: Bool
     public var interrupted: Bool?
+    public var audio_end: Bool?
 }
 
 public struct AXQuery: Codable, Equatable, Sendable {

@@ -729,7 +729,11 @@ class SessionBrain(Brain):
 
     async def raw(self, lines, *, stop_on_error: bool = False):
         frame = self.ring.newest()
-        if not frame or not lines:
+        if not frame:
+            raise ValueError(
+                "no screen frame yet — enable Freefall under Privacy & Security → Screen & System Audio Recording"
+            )
+        if not lines:
             raise ValueError("need a frame and at least one command")
         # The table read for this frame, as a planner turn waits for it
         # (BrainLoop._turn): the client sends it just after the frame.

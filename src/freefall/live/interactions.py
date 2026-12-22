@@ -282,7 +282,7 @@ class GeminiInteractionsBackend:
         await self._send({"event_type": "input.audio.append", "data": data})
 
     async def send_frame(self, frame: Frame, note: str = "") -> bool:
-        jpeg = fit_frame(frame)
+        jpeg = frame.jpeg if max(frame.width, frame.height) <= MAX_EDGE else await asyncio.to_thread(fit_frame, frame)
         await self._send(
             {
                 "event_type": "input.video.append",

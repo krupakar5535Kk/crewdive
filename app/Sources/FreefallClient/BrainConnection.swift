@@ -7,6 +7,8 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
     public let url: URL
     public var onEvent: ((Envelope) -> Void)?
     public var onMedia: ((MediaFrame) -> Void)?
+    /// Fast off-main callback for streaming voice audio so decode/enqueue never stalls on @MainActor.
+    public var onVoiceMedia: ((MediaFrame) -> Void)?
     public var onOpen: (() -> Void)?
     public var onClose: ((String) -> Void)?
     var task: URLSessionWebSocketTask?
@@ -59,7 +61,11 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
                 if case .string(let s) = msg, let env = try? Envelope.decode(s) {
                     DispatchQueue.main.async { self.onEvent?(env) }
                 } else if case .data(let d) = msg, let m = try? MediaFrame.decode(d) {
-                    DispatchQueue.main.async { self.onMedia?(m) }
+                    if m.kind == .voice, let voiceHandler = self.onVoiceMedia {
+                        voiceHandler(m)
+                    } else {
+                        DispatchQueue.main.async { self.onMedia?(m) }
+                    }
                 }
                 self.receive()
             }

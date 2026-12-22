@@ -155,14 +155,25 @@ public final class MicStreamer: MicrophoneStreaming {
     public private(set) var running = false
     /// Core Audio device to open; nil = the system default input.
     public var deviceID: UInt32?
+    /// Enable macOS Voice Processing / AEC on inputNode (falls back gracefully if unsupported).
+    public var enableAEC: Bool = true
+    private var configObserver: NSObjectProtocol?
 
     public init() {}
+
+    deinit {
+        if let obs = configObserver { NotificationCenter.default.removeObserver(obs) }
+    }
 
     public static var permission: AVAuthorizationStatus { AVCaptureDevice.authorizationStatus(for: .audio) }
 
     public func start() throws {
         guard !running else { return }
         let input = engine.inputNode
+        if enableAEC {
+            // Best-effort macOS Acoustic Echo Cancellation when built-in speakers & mic run together.
+            try? input.setVoiceProcessingEnabled(true)
+        }
         if var id = deviceID, let unit = input.audioUnit {
             // A device that vanished since Settings listed it: keep the default.
             _ = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
@@ -177,9 +188,39 @@ public final class MicStreamer: MicrophoneStreaming {
             // Left in place, this tap makes the next start install a second
             // one on bus 0, and AVAudioEngine raises an uncaught exception.
             input.removeTap(onBus: 0)
-            throw error
+            if enableAEC {
+                try? input.setVoiceProcessingEnabled(false)
+                let fallbackFmt = Self.tapFormat(hardware: input.inputFormat(forBus: 0), node: input.outputFormat(forBus: 0))
+                converter = PCMConverter(from: fallbackFmt)
+                input.installTap(onBus: 0, bufferSize: 1024, format: fallbackFmt) { [weak self] buf, _ in self?.handle(buf) }
+                do {
+                    try engine.start()
+                } catch {
+                    input.removeTap(onBus: 0)
+                    throw error
+                }
+            } else {
+                throw error
+            }
+        }
+        if configObserver == nil {
+            configObserver = NotificationCenter.default.addObserver(
+                forName: .AVAudioEngineConfigurationChange,
+                object: engine,
+                queue: nil
+            ) { [weak self] _ in
+                self?.restartAfterConfigChange()
+            }
         }
         running = true
+    }
+
+    private func restartAfterConfigChange() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.running else { return }
+            self.stop()
+            try? self.start()
+        }
     }
 
     /// The format the microphone tap is installed with: the input hardware's
