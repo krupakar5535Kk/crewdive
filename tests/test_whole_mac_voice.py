@@ -525,3 +525,84 @@ def test_context_prompt_and_raw_no_frame_message():
 
     asyncio.run(run())
     assert instant.match("open antigravity", platform="macos") is not None
+
+
+def test_hybrid_vad_audio_stream_end_and_adaptive_resolve_wait():
+    import struct
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from freefall.live.agent import LiveAgent, RESOLVE_WAIT_AFTER_ACT_S, RESOLVE_WAIT_IDLE_S
+    from freefall.live.base import LiveEvent
+
+    loud = struct.pack("<" + "h" * 480, *([8000] * 480))
+    quiet = b"\x00\x00" * 480
+
+    async def run():
+        now = [10.0]
+        s = SimpleNamespace(
+            clock=SimpleNamespace(now=lambda: now[0]),
+            mode="drive",
+            state={"frontmost_app": "Finder"},
+            ring=SimpleNamespace(newest=lambda: SimpleNamespace(width=1280, height=800)),
+            emit=AsyncMock(),
+        )
+        backend = SimpleNamespace(
+            full_duplex=False,
+            send_audio=AsyncMock(),
+            send_audio_end=AsyncMock(),
+        )
+        agent = LiveAgent(s, backend, None, None)
+
+        # Idle silence before any speech must NOT trigger send_audio_end.
+        agent.feed_audio(quiet)
+        agent.feed_audio(None)
+        await agent._audio()
+        assert backend.send_audio_end.await_count == 0
+
+        # Speech followed by 0.30 s silence (< 0.50 s) must NOT flush early.
+        agent.feed_audio(loud)
+        now[0] = 10.30
+        agent.feed_audio(quiet)
+        agent.feed_audio(None)
+        await agent._audio()
+        assert backend.send_audio_end.await_count == 0
+
+        # Silence reaching 0.55 s (>= 0.50 s) flushes ONCE, then stays latched.
+        now[0] = 10.55
+        agent.feed_audio(quiet)
+        now[0] = 11.20
+        agent.feed_audio(quiet)
+        agent.feed_audio(None)
+        await agent._audio()
+        assert backend.send_audio_end.await_count == 1
+
+        # Server activity(active=False) clears speech state so no extra flush fires.
+        agent.feed_audio(loud)
+        agent.feed_audio(None)
+        await agent._audio()
+        await agent._on_event(LiveEvent("activity", active=False))
+        now[0] = 12.50
+        agent.feed_audio(quiet)
+        agent.feed_audio(None)
+        await agent._audio()
+        assert backend.send_audio_end.await_count == 1
+
+        # Full-duplex backend never sends audio_stream_end.
+        agent.duplex = True
+        agent.feed_audio(loud)
+        now[0] = 14.00
+        agent.feed_audio(quiet)
+        agent.feed_audio(None)
+        await agent._audio()
+        assert backend.send_audio_end.await_count == 1
+
+        # Adaptive AX retry window: 0.5 s idle, 1.5 s right after an action.
+        agent.last_act_t = None
+        assert agent._resolve_wait_s() == RESOLVE_WAIT_IDLE_S
+        agent.last_act_t = now[0] - 0.8
+        assert agent._resolve_wait_s() == RESOLVE_WAIT_AFTER_ACT_S
+        agent.last_act_t = now[0] - 3.0
+        assert agent._resolve_wait_s() == RESOLVE_WAIT_IDLE_S
+
+    asyncio.run(run())

@@ -69,6 +69,10 @@ Tools:
 If a tool fails, fix it once or tell the user in a few words. If the user corrects you, follow the correction. Spelled letters ("J E V") mean that exact word."""
 
 INSTANT_DEDUP_S = 6.0
+HYBRID_VAD_SILENCE_S = 0.50
+RESOLVE_WAIT_IDLE_S = 0.50
+RESOLVE_WAIT_AFTER_ACT_S = 1.50
+RESOLVE_SETTLE_WINDOW_S = 2.0
 HYBRID_TAB_KEYS = frozenset({("control", "tab"), ("control", "shift", "tab")})
 _TYPE_ARG_RX = re.compile(r'^(type\s+)"(?:\\.|[^"\\])*"', re.I)
 _TYPE_ANYWHERE_RX = re.compile(r'\b(type|dictate|write|find)\s+"((?:\\.|[^"\\])*)"', re.I)
@@ -500,8 +504,24 @@ class LiveAgent:
             if pcm is None:
                 return
             self.metrics.audio_s += len(pcm) / 2 / 24000
+            now = self.s.clock.now()
             if voiced(pcm):
-                self.last_voice_t = self.s.clock.now()
+                self.last_voice_t = now
+                self._audio_speech_open = True
+                self._audio_end_sent = False
+            elif (
+                not self.duplex
+                and getattr(self, "_audio_speech_open", False)
+                and not getattr(self, "_audio_end_sent", False)
+                and now - self.last_voice_t >= HYBRID_VAD_SILENCE_S
+            ):
+                end_fn = getattr(self.backend, "send_audio_end", None)
+                if callable(end_fn):
+                    self._audio_speech_open = False
+                    self._audio_end_sent = True
+                    await self.backend.send_audio(pcm, 24000)
+                    await end_fn()
+                    continue
             await self.backend.send_audio(pcm, 24000)
 
     def frame_gap(self) -> float:
@@ -677,6 +697,9 @@ class LiveAgent:
                 if self.duplex:
                     self.heard_stop = False
                     await self._barge_in()
+            else:
+                self._audio_speech_open = False
+                self._audio_end_sent = False
             await s.emit("live.activity", who="user", active=ev.active)
         elif ev.kind == "interrupted":
             # Discard the partial reply before either turn_complete or the next reply arrives.
@@ -697,6 +720,8 @@ class LiveAgent:
             self.agent_text = ""
             self.user_text = ""
             self._instant_checked_utterance = False
+            self._audio_speech_open = False
+            self._audio_end_sent = False
             self._turn_executed_sigs.clear()
             self.denials = 0
             cur_front = self._frontmost_app()
@@ -1032,6 +1057,12 @@ class LiveAgent:
         )
         return {"ok": True, "found": True, "ref": self._ref(f), "label": f.label, "via": f.via}
 
+    def _resolve_wait_s(self) -> float:
+        """Keep the full 1.5 s AX retry right after an action; shorten to 0.5 s on a static screen."""
+        if self.last_act_t is not None and (self.s.clock.now() - self.last_act_t) < RESOLVE_SETTLE_WINDOW_S:
+            return RESOLVE_WAIT_AFTER_ACT_S
+        return RESOLVE_WAIT_IDLE_S
+
     async def _resolve_line(self, line: str) -> tuple[str | None, str | None]:
         """Replace @"target" / @tN with coordinates. Returns (line, error)."""
         if m_bad := _BAD_AT_COORD_RX.match(line):
@@ -1050,7 +1081,7 @@ class LiveAgent:
                 parts.append(resolved[pos : m.start()])
                 desc = m.group(1) or m.group(2)
                 if desc:
-                    f = await self.resolver.find(desc)
+                    f = await self.resolver.find(desc, wait_s=self._resolve_wait_s())
                     if f is None:
                         return None, f"could not find {desc!r} on screen"
                     self._ref(f)

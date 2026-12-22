@@ -110,6 +110,10 @@ class GeminiLiveBackend:
         chunk = resample_pcm16(pcm, rate, self.audio_rate)
         await self.session.send_audio(chunk, sample_rate=self.audio_rate)
 
+    async def send_audio_end(self) -> None:
+        if self.session is not None:
+            await self.session.send_audio_end()
+
     async def send_frame(self, frame: Frame, note: str = "") -> bool:
         ok = await self.session.send_frame(frame, wait=False)
         if ok:
