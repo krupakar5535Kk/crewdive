@@ -27,6 +27,7 @@ from typing import Any
 from PIL import Image, ImageChops
 
 from .. import draw, instant
+from ..app_index import resolve_app
 from ..audio.utterance import is_stop
 from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
 from ..decide.base import Question
@@ -44,8 +45,10 @@ from ..mac_general import (
     run_menu_action,
     run_window_action,
 )
+from ..ocr_ground import warmup_ocr_async
 from ..redact import redact
 from ..types import Frame, ToolSpec
+from ..ui_aliases import clear_turn_blocklist, evict_last_alias, parse_negative_correction
 from ..user_shortcuts import UserShortcut, match_shortcut, plan_shortcut
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
 from .resolve import Found, Resolver
@@ -65,7 +68,8 @@ Tools:
     open "Notes"       open "https://..."
     click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
     type "hello"       press return        press {"ctrl" if sys.platform == "win32" else "cmd"}+c       press {"ctrl" if sys.platform == "win32" else "cmd"}+v       wait 300
-  FORBIDDEN in act(lines): NEVER write `click @400,200` / `click @(400, 200)` / `@x,y`, NEVER write shell commands, NEVER invent verbs. Write brackets literally: `press cmd+[` (NOT `cmd+bracketleft`).
+  FORBIDDEN in act(lines): NEVER write `click @400,200` / `click @(400, 200)` / `@x,y`, NEVER write shell flags like `open -a Foo` (always write `open "Foo"`), NEVER write shell commands, NEVER invent verbs. Write brackets literally: `press cmd+[` (NOT `cmd+bracketleft`).
+  App vs UI rule: When the user says "open <AppName>" without "chat"/"tab"/"link"/"sidebar", ALWAYS call `open "<AppName>"` for the macOS app — NEVER click a chat/history item on the current webpage that shares the name.
   Prefer open for apps and sites (one fast step): e.g. open "Notes", open "Claude" (or open "https://claude.ai/" if absent), open "Google Chrome" then open "https://www.youtube.com/results?search_query=best+music". Never use Spotlight/clicking Dock when open works.
   If a tool returns dedup=true ("already executed"), do NOT retry, re-type, or open duplicate tabs — just confirm briefly.
   If a click returns ambiguous=true with `choices`, ask the user that short question naming those options immediately — do NOT guess or retry blindly.
@@ -96,6 +100,19 @@ _BAD_AT_COORD_RX = re.compile(
     r"^\s*(?:click|double|double_click|right_click|move|hover|scroll)\s+@\(?\s*(-?\d+)\s*,\s*(-?\d+)\s*\)?",
     re.I,
 )
+_OPEN_FLAG_A_RX = re.compile(r"^\s*open\s+-a\s+", re.I)
+
+
+def _is_multi_step_claim_bypass(ev: LiveEvent) -> bool:
+    """Allow only >=3-line continuations past a Tier-1 claim lock."""
+    if ev.name != "act":
+        return False
+    lines = ev.args.get("lines")
+    if isinstance(lines, str):
+        return len([l for l in lines.splitlines() if l.strip()]) >= 3
+    if isinstance(lines, (list, tuple)):
+        return len([l for l in lines if isinstance(l, str) and l.strip()]) >= 3
+    return False
 FOCUS_UNKNOWN_HINT = (
     "STOP retrying type/press enter in a loop. Click the visible input box once "
     '(using click @"field" or a find ref) or ask the user once to focus it or say yes to continue.'
@@ -409,6 +426,12 @@ class LiveAgent:
         self._audio_last_t: float | None = None
         self._audio_dt_ms: list[float] = []
         self._last_frontmost_app: str | None = None
+        # Turn epoch / Tier-1 claim lock / single-line redacted turn_trace state.
+        self._turn_epoch = 0
+        self._turn_trace_id = 0
+        self._claimed_turn_epoch: int | None = None
+        self._claimed_winner = ""
+        self._turn_t0: float | None = None
         cfg = getattr(session, "cfg", None)
         # Opt-in client audioStreamEnd backstop; default False on gemini-live-1
         # where server silenceDurationMs is already 300 ms.
@@ -485,8 +508,51 @@ class LiveAgent:
         self._audio_dt_ms = []
 
     # ---------------------------------------------------------------- lifecycle
+    def _bump_turn_epoch(self, reason: str = "") -> int:
+        epoch = getattr(self, "_turn_epoch", 0) + 1
+        self._turn_epoch = epoch
+        self._claimed_turn_epoch = None
+        self._claimed_winner = ""
+        clock = getattr(self.s, "clock", None)
+        self._turn_t0 = clock.now() if clock is not None else time.monotonic()
+        if reason == "vad_start":
+            clear_turn_blocklist()
+        return epoch
+
+    def _is_stale(self, epoch: int | None) -> bool:
+        return epoch is not None and epoch != getattr(self, "_turn_epoch", 0)
+
+    def _claim_turn(self, epoch: int, winner: str) -> None:
+        self._claimed_turn_epoch = epoch
+        self._claimed_winner = winner
+
+    def _emit_turn_trace(
+        self,
+        winner: str,
+        *,
+        t1_ms: int = 0,
+        t2_ms: int = 0,
+        t3_ms: int = 0,
+        total_ms: int | None = None,
+        skip: str = "none",
+    ) -> None:
+        tid = getattr(self, "_turn_trace_id", 0) + 1
+        self._turn_trace_id = tid
+        if total_ms is None:
+            t0 = getattr(self, "_turn_t0", None)
+            clock = getattr(self.s, "clock", None)
+            if t0 is not None and clock is not None:
+                total_ms = max(0, round((clock.now() - t0) * 1000))
+            else:
+                total_ms = max(0, int(t1_ms) + int(t2_ms) + int(t3_ms))
+        _log(
+            f"turn_trace turn={tid} winner={winner} t1_ms={int(t1_ms)} "
+            f"t2_ms={int(t2_ms)} t3_ms={int(t3_ms)} total_ms={int(total_ms)} skip={skip}"
+        )
+
     async def start(self) -> None:
         self._last_frontmost_app = self._frontmost_app()
+        warmup_ocr_async()
         await self.backend.connect(LIVE_PROMPT + self._context_suffix(), TOOLS)
         self.metrics.started_t = self.s.clock.now()
         self.loops = [
@@ -646,7 +712,7 @@ class LiveAgent:
     async def _on_event(self, ev: LiveEvent) -> None:
         s = self.s
         if ev.kind == "tool_call":
-            if self.user_text.strip() and not self._instant_checked_utterance:
+            if getattr(self, "user_text", "").strip() and not getattr(self, "_instant_checked_utterance", False):
                 self._finalize_user_text("tool_call")
             if ev.call_id and (ev.call_id in self._tool_tasks or ev.call_id in self._answered):
                 # The same call again (a reconnect that resends it): never a
@@ -659,6 +725,19 @@ class LiveAgent:
             if self.heard_stop:
                 self.trace.append({"t": round(s.clock.now(), 3), "refused_after_stop": ev.name})
                 await self._reply(ev, {"ok": False, "error": HEARD_STOP})
+                return
+            claimed_ep = getattr(self, "_claimed_turn_epoch", None)
+            cur_ep = getattr(self, "_turn_epoch", 0)
+            if (
+                ev.name in ("act", "find")
+                and claimed_ep is not None
+                and claimed_ep == cur_ep
+                and not _is_multi_step_claim_bypass(ev)
+            ):
+                winner = getattr(self, "_claimed_winner", "tier1_app") or "tier1_app"
+                self.trace.append({"t": round(s.clock.now(), 3), "claimed_by_tier1": ev.name, "winner": winner})
+                self._emit_turn_trace(winner, skip="claimed_by_tier1")
+                await self._reply(ev, {"ok": True, "already_handled_by_tier1": True, "winner": winner})
                 return
             t = asyncio.create_task(self._tool(ev))
             self.tasks.add(t)
@@ -717,6 +796,7 @@ class LiveAgent:
             self.metrics.speech_events.append((s.clock.now(), ev.active))
             self.trace.append({"t": round(s.clock.now(), 3), "vad": "start" if ev.active else "end"})
             if ev.active:
+                self._bump_turn_epoch("vad_start")
                 self.user_text = ""
                 self._instant_checked_utterance = False
                 self._turn_executed_sigs.clear()
@@ -730,6 +810,7 @@ class LiveAgent:
             await s.emit("live.activity", who="user", active=ev.active)
         elif ev.kind == "interrupted":
             # Discard the partial reply before either turn_complete or the next reply arrives.
+            self._bump_turn_epoch("interrupted")
             if getattr(self, "_audio_chunks", 0) > 0:
                 self._emit_audio_stats_and_reset("interrupted")
             self.agent_text = ""
@@ -747,6 +828,8 @@ class LiveAgent:
             self.agent_text = ""
             self.user_text = ""
             self._instant_checked_utterance = False
+            self._claimed_turn_epoch = None
+            self._claimed_winner = ""
             self._audio_speech_open = False
             self._audio_end_sent = False
             self._turn_executed_sigs.clear()
@@ -772,6 +855,7 @@ class LiveAgent:
         them, and while the agent's voice is still playing the client is
         told to drop it (`interrupted`), as the server does on other models."""
         s = self.s
+        self._bump_turn_epoch("barge_in")
         for cid, task in list(self._tool_tasks.items()):
             if not task.done():
                 self._barged.add(cid)
@@ -788,6 +872,7 @@ class LiveAgent:
         stop like Esc twice (tools, a delegated job), drop the agent's queued
         voice, and refuse its tool calls until the user speaks again."""
         s = self.s
+        self._bump_turn_epoch("spoken_stop")
         self.heard_stop = True
         self.playing_until = NOT_PLAYING
         self.agent_text = ""
@@ -830,6 +915,8 @@ class LiveAgent:
             return "none", None
         if self._has_pending_confirm() and parse_voice_confirm(cleaned) is not None:
             return "confirm", None
+        if parse_negative_correction(cleaned) is not None:
+            return "correction", None
         s = self.s
         mode = getattr(s, "mode", None)
         if mode != "guide" and not is_stop(cleaned):
@@ -893,6 +980,43 @@ class LiveAgent:
         for line in sig:
             self._recent_open_lines.append((now, line))
 
+    def _handle_negative_correction(self, cleaned: str, *, epoch: int, t1_ms: int) -> bool:
+        corr = parse_negative_correction(cleaned)
+        if corr is None:
+            return False
+        _evicted, _prev_app, prev_phrase = evict_last_alias()
+        if corr == "open_app" and prev_phrase:
+            installed = resolve_app(prev_phrase)
+            if installed:
+                self._claim_turn(epoch, "tier1_app")
+                task = asyncio.create_task(
+                    self._run_correction_open(installed, epoch=epoch, t1_ms=t1_ms)
+                )
+                self.tasks.add(task)
+                task.add_done_callback(self.tasks.discard)
+                return True
+        self._emit_turn_trace("miss", t1_ms=t1_ms, skip="correction_evicted")
+        if not self.duplex:
+            t = asyncio.create_task(
+                self._send_note("[Freefall note] Cleared the wrong match. Ask briefly which app or button to open.")
+            )
+            self.tasks.add(t)
+            t.add_done_callback(self.tasks.discard)
+        return True
+
+    async def _run_correction_open(self, app_name: str, *, epoch: int, t1_ms: int) -> None:
+        if self._is_stale(epoch):
+            self._emit_turn_trace("tier1_app", t1_ms=t1_ms, skip="stale_turn")
+            return
+        res = await self.tool_act([f'open "{app_name}"'], from_instant=True, epoch=epoch)
+        if self._is_stale(epoch):
+            self._emit_turn_trace("tier1_app", t1_ms=t1_ms, skip="stale_turn")
+            return
+        ok = bool(res.get("ok", False))
+        self._emit_turn_trace("tier1_app", t1_ms=t1_ms, skip="correction_evicted" if ok else "error")
+        if ok and not self.duplex:
+            await self._send_note(f"[Freefall note] Cleared the wrong match and opened {app_name}. Confirm briefly.")
+
     def _finalize_user_text(self, via: str) -> None:
         if self._instant_checked_utterance or self.heard_stop or self.closed:
             return
@@ -902,11 +1026,19 @@ class LiveAgent:
         # Mark checked unconditionally so subsequent streaming audio_out chunks
         # never re-classify or spam brain.log when match=none.
         self._instant_checked_utterance = True
+        epoch = self._bump_turn_epoch("finalize")
+        t1_0 = time.monotonic()
         match_kind, intent = self._match_utterance(cleaned)
+        t1_ms = round((time.monotonic() - t1_0) * 1000)
+        if match_kind != "correction":
+            clear_turn_blocklist()
         _log(f"live_tx_in final=True chars={len(cleaned)} match={match_kind} via={via}")
         if self._maybe_answer_confirm(cleaned):
+            self._emit_turn_trace("confirm", t1_ms=t1_ms)
             return
-        self._dispatch_hybrid_instant(cleaned, intent)
+        if self._handle_negative_correction(cleaned, epoch=epoch, t1_ms=t1_ms):
+            return
+        self._dispatch_hybrid_instant(cleaned, intent, epoch=epoch, t1_ms=t1_ms)
 
     async def _finalize_user_text_async(self, via: str) -> None:
         if self._instant_checked_utterance or self.heard_stop or self.closed:
@@ -915,14 +1047,22 @@ class LiveAgent:
         if not cleaned:
             return
         self._instant_checked_utterance = True
+        epoch = self._bump_turn_epoch("finalize")
+        t1_0 = time.monotonic()
         match_kind, intent = self._match_utterance(cleaned)
+        t1_ms = round((time.monotonic() - t1_0) * 1000)
+        if match_kind != "correction":
+            clear_turn_blocklist()
         _log(f"live_tx_in final=True chars={len(cleaned)} match={match_kind} via={via}")
         if self._maybe_answer_confirm(cleaned):
+            self._emit_turn_trace("confirm", t1_ms=t1_ms)
             return
         if self.duplex and is_stop(cleaned):
             await self._spoken_stop()
             return
-        self._dispatch_hybrid_instant(cleaned, intent)
+        if self._handle_negative_correction(cleaned, epoch=epoch, t1_ms=t1_ms):
+            return
+        self._dispatch_hybrid_instant(cleaned, intent, epoch=epoch, t1_ms=t1_ms)
 
     def _schedule_hybrid_instant(self, text: str) -> None:
         if self._instant_checked_utterance or self.heard_stop or self.closed:
@@ -931,30 +1071,38 @@ class LiveAgent:
         if not cleaned:
             return
         self._instant_checked_utterance = True
+        epoch = self._bump_turn_epoch("schedule")
+        t1_0 = time.monotonic()
         _, intent = self._match_utterance(cleaned)
-        self._dispatch_hybrid_instant(cleaned, intent)
+        t1_ms = round((time.monotonic() - t1_0) * 1000)
+        self._dispatch_hybrid_instant(cleaned, intent, epoch=epoch, t1_ms=t1_ms)
 
-    def _dispatch_hybrid_instant(self, cleaned: str, payload: Any) -> None:
+    def _dispatch_hybrid_instant(self, cleaned: str, payload: Any, *, epoch: int | None = None, t1_ms: int = 0) -> None:
         s = self.s
+        cur_epoch = getattr(self, "_turn_epoch", 0) if epoch is None else epoch
         if getattr(s, "mode", None) == "guide" or is_stop(cleaned):
             return
         if isinstance(payload, UserShortcut):
-            task = asyncio.create_task(self._run_user_shortcut(payload))
+            self._claim_turn(cur_epoch, "shortcut")
+            task = asyncio.create_task(self._run_user_shortcut(payload, epoch=cur_epoch, t1_ms=t1_ms))
             self.tasks.add(task)
             task.add_done_callback(self.tasks.discard)
             return
         if isinstance(payload, tuple) and payload and all(isinstance(x, str) for x in payload):
-            task = asyncio.create_task(self._run_general_action("menu", payload))
+            self._claim_turn(cur_epoch, "menu")
+            task = asyncio.create_task(self._run_general_action("menu", payload, epoch=cur_epoch, t1_ms=t1_ms))
             self.tasks.add(task)
             task.add_done_callback(self.tasks.discard)
             return
         if isinstance(payload, WindowAction):
-            task = asyncio.create_task(self._run_general_action("window", payload))
+            self._claim_turn(cur_epoch, "window")
+            task = asyncio.create_task(self._run_general_action("window", payload, epoch=cur_epoch, t1_ms=t1_ms))
             self.tasks.add(task)
             task.add_done_callback(self.tasks.discard)
             return
         if isinstance(payload, FileAction):
-            task = asyncio.create_task(self._run_general_action("file", payload))
+            self._claim_turn(cur_epoch, "file")
+            task = asyncio.create_task(self._run_general_action("file", payload, epoch=cur_epoch, t1_ms=t1_ms))
             self.tasks.add(task)
             task.add_done_callback(self.tasks.discard)
             return
@@ -965,25 +1113,33 @@ class LiveAgent:
             )
             if not allowed:
                 return
-            task = asyncio.create_task(self._run_hybrid_instant(cleaned, intent))
+            if intent.kind in ("open", "system"):
+                self._claim_turn(cur_epoch, "tier1_app")
+            task = asyncio.create_task(self._run_hybrid_instant(cleaned, intent, epoch=cur_epoch, t1_ms=t1_ms))
             self.tasks.add(task)
             task.add_done_callback(self.tasks.discard)
             return
         if parse_ax_click(cleaned) and getattr(s, "try_ax_click", None) is not None:
-            task = asyncio.create_task(self._run_hybrid_ax_click(cleaned))
+            task = asyncio.create_task(self._run_hybrid_ax_click(cleaned, epoch=cur_epoch, t1_ms=t1_ms))
             self.tasks.add(task)
             task.add_done_callback(self.tasks.discard)
 
-    async def _run_user_shortcut(self, sc: UserShortcut) -> None:
+    async def _run_user_shortcut(self, sc: UserShortcut, *, epoch: int | None = None, t1_ms: int = 0) -> None:
         t0 = self.s.clock.now()
+        if self._is_stale(epoch):
+            self._emit_turn_trace("shortcut", t1_ms=t1_ms, skip="stale_turn")
+            return
         lines, sys_ops = plan_shortcut(sc, platform=getattr(self.s, "platform", None))
         ok = True
         err = "none"
         if lines:
-            res = await self.tool_act(lines, from_instant=True)
+            res = await self.tool_act(lines, from_instant=True, epoch=epoch)
             ok = bool(res.get("ok", False))
             if not ok:
                 err = _sanitize_error(str(res.get("error", "")))
+        if self._is_stale(epoch):
+            self._emit_turn_trace("shortcut", t1_ms=t1_ms, skip="stale_turn")
+            return
         if ok and sys_ops:
             if getattr(self.s, "mode", None) == "dry-run":
                 pass
@@ -993,13 +1149,17 @@ class LiveAgent:
                     ok, err = False, "system_unavailable"
                 else:
                     for action, val in sys_ops:
+                        if self._is_stale(epoch):
+                            self._emit_turn_trace("shortcut", t1_ms=t1_ms, skip="stale_turn")
+                            return
                         s_ok, s_err = await _to_thread(runner, action, val)
                         if not s_ok:
                             ok, err = False, str(s_err or "system_failed")
                             break
         ms = round((self.s.clock.now() - t0) * 1000)
         _log(f"route=shortcut kind={sc.name.lower().replace(' ', '_')} ok={ok} elapsed_ms={ms} err={err}")
-        if ok and not self.duplex:
+        self._emit_turn_trace("shortcut", t1_ms=t1_ms + ms, total_ms=t1_ms + ms, skip="none" if ok else "error")
+        if ok and not self.duplex and not self._is_stale(epoch):
             await self._send_note(f"[Freefall note] Ran shortcut {sc.name}. Do not repeat; confirm briefly.")
 
     async def _ask_general_confirm(self, summary: str) -> bool:
@@ -1008,19 +1168,26 @@ class LiveAgent:
             return bool(await ask_fn(summary))
         return False
 
-    async def _run_general_action(self, kind: str, payload: Any) -> None:
+    async def _run_general_action(self, kind: str, payload: Any, *, epoch: int | None = None, t1_ms: int = 0) -> None:
         t0 = self.s.clock.now()
+        if self._is_stale(epoch):
+            self._emit_turn_trace(kind, t1_ms=t1_ms, skip="stale_turn")
+            return
         mode = getattr(self.s, "mode", None)
         ok = False
         err = "none"
         note = ""
         if mode == "dry-run":
             _log(f"route={kind} kind={kind} ok=True elapsed_ms=0 err=dry_run")
+            self._emit_turn_trace(kind, t1_ms=t1_ms, skip="dry_run")
             return
         if kind == "menu":
             approved = False
             if is_destructive_menu_path(payload):
                 approved = await self._ask_general_confirm(f"Click destructive menu item {' > '.join(payload)}?")
+                if self._is_stale(epoch):
+                    self._emit_turn_trace(kind, t1_ms=t1_ms, skip="stale_turn")
+                    return
                 if not approved:
                     err = "confirm_required:destructive_menu"
             if err == "none":
@@ -1031,12 +1198,18 @@ class LiveAgent:
             approved = False
             if payload.destructive:
                 approved = await self._ask_general_confirm(f"Run window action {payload.action}?")
+                if self._is_stale(epoch):
+                    self._emit_turn_trace(kind, t1_ms=t1_ms, skip="stale_turn")
+                    return
                 if not approved:
                     err = f"confirm_required:{payload.action}"
             if err == "none":
                 ok, w_err, press_line = await _to_thread(run_window_action, payload, confirmed=approved)
+                if self._is_stale(epoch):
+                    self._emit_turn_trace(kind, t1_ms=t1_ms, skip="stale_turn")
+                    return
                 if ok and press_line:
-                    res = await self.tool_act([press_line], from_instant=True)
+                    res = await self.tool_act([press_line], from_instant=True, epoch=epoch)
                     ok = bool(res.get("ok", False))
                     err = _sanitize_error(str(res.get("error", ""))) if not ok else "none"
                 else:
@@ -1046,72 +1219,105 @@ class LiveAgent:
             approved = False
             if payload.destructive:
                 approved = await self._ask_general_confirm(f"Confirm file action {payload.op} on {payload.name}?")
+                if self._is_stale(epoch):
+                    self._emit_turn_trace(kind, t1_ms=t1_ms, skip="stale_turn")
+                    return
                 if not approved:
                     err = f"confirm_required:{payload.op}"
             if err == "none":
                 ok, f_err, hits = await _to_thread(run_file_action, payload, confirmed=approved)
                 err = f_err or "none"
                 note = f"File {payload.op}: {len(hits)} match(es)."
+        if self._is_stale(epoch):
+            self._emit_turn_trace(kind, t1_ms=t1_ms, skip="stale_turn")
+            return
         ms = round((self.s.clock.now() - t0) * 1000)
         _log(f"route={kind} kind={kind} ok={ok} elapsed_ms={ms} err={_sanitize_error(err) if not ok else 'none'}")
+        self._emit_turn_trace(kind, t1_ms=t1_ms + ms, total_ms=t1_ms + ms, skip="none" if ok else "error")
         if not self.duplex:
             if ok:
                 await self._send_note(f"[Freefall note] {note} Confirm briefly.")
             elif err.startswith("confirm_required:"):
                 await self._send_note("[Freefall note] Confirmation required before that action. Ask the user briefly.")
 
-    async def _run_hybrid_ax_click(self, text: str) -> None:
+    async def _run_hybrid_ax_click(self, text: str, *, epoch: int | None = None, t1_ms: int = 0) -> None:
         t0 = self.s.clock.now()
+        if self._is_stale(epoch):
+            self._emit_turn_trace("ax_click", t1_ms=t1_ms, skip="stale_turn")
+            return
         status_task: asyncio.Task | None = None
 
         async def _emit_working_later() -> None:
             await asyncio.sleep(0.40)
             emit_fn = getattr(self.s, "emit", None)
-            if callable(emit_fn):
+            if callable(emit_fn) and not self._is_stale(epoch):
                 await emit_fn("computer.label.updated", label="Working")
 
         try:
             status_task = asyncio.create_task(_emit_working_later())
             async with self.act_lock:
+                if self._is_stale(epoch):
+                    self._emit_turn_trace("ax_click", t1_ms=t1_ms, skip="stale_turn")
+                    return
                 with self.s.live_turn() as held:
                     if not held:
                         return
                     handled, err, ms = await self.s.try_ax_click(text)
         except Exception as exc:
             _log(f"route=ax_click kind=click ok=False elapsed_ms=0 err={redact(str(exc))[:120]}")
+            self._emit_turn_trace("miss", t1_ms=t1_ms, skip="error")
             return
         finally:
             if status_task is not None and not status_task.done():
                 status_task.cancel()
-        if not handled:
+        if self._is_stale(epoch):
+            self._emit_turn_trace("ax_click", t1_ms=t1_ms, t2_ms=ms, skip="stale_turn")
             return
+        if not handled:
+            self._emit_turn_trace("miss", t1_ms=t1_ms, t2_ms=ms, skip="no_match")
+            return
+        via = str(getattr(self.s, "_last_ax_via", "ax") or "ax")
+        winner = "ocr" if via == "ocr" else "ax_click"
         if isinstance(err, str) and err.startswith("ambiguous:"):
             prompt = err.removeprefix("ambiguous:").strip()
             _log(f"route=ax_click kind=disambiguate ok=False elapsed_ms={ms} err=ambiguous")
+            self._emit_turn_trace(winner, t1_ms=t1_ms, t2_ms=ms, total_ms=t1_ms + ms, skip="ambiguous")
             self.trace.append({"t": round(t0, 3), "ms": ms, "route": "ax_click", "ok": False, "error": "ambiguous"})
             if not self.duplex:
                 await self._send_note(f"[Freefall note] {prompt} Ask the user briefly without retrying.")
             return
         ok = err is None
         _log(f"route=ax_click kind=click ok={ok} elapsed_ms={ms} err={redact(err or 'none')[:120]}")
+        self._emit_turn_trace(winner, t1_ms=t1_ms, t2_ms=ms, total_ms=t1_ms + ms, skip="none" if ok else "error")
         self.trace.append({"t": round(t0, 3), "ms": ms, "route": "ax_click", "ok": ok, "error": err})
         if ok and not self.duplex:
             await self._send_note("[Freefall note] Clicked matching element via Accessibility. Confirm briefly.")
 
-    async def _run_hybrid_instant(self, text: str, intent: instant.Intent) -> None:
+    async def _run_hybrid_instant(
+        self, text: str, intent: instant.Intent, *, epoch: int | None = None, t1_ms: int = 0
+    ) -> None:
         t0 = self.s.clock.now()
+        if self._is_stale(epoch):
+            self._emit_turn_trace("tier1_app", t1_ms=t1_ms, skip="stale_turn")
+            return
         if intent.kind == "system":
             runner = getattr(self.s, "system_runner", None)
             if getattr(self.s, "mode", None) == "dry-run":
                 _log(f"route=system kind={intent.text} ok=True elapsed_ms=0 err=none")
+                self._emit_turn_trace("tier1_app", t1_ms=t1_ms, skip="dry_run")
                 return
             if runner is None:
                 _log(f"route=system kind={intent.text} ok=False elapsed_ms=0 err=unavailable")
+                self._emit_turn_trace("tier1_app", t1_ms=t1_ms, skip="unavailable")
                 return
             val = intent.count if intent.text == "volume_set" else None
             ok, err = await asyncio.to_thread(runner, intent.text, val)
+            if self._is_stale(epoch):
+                self._emit_turn_trace("tier1_app", t1_ms=t1_ms, skip="stale_turn")
+                return
             ms = round((self.s.clock.now() - t0) * 1000)
             _log(f"route=system kind={intent.text} ok={ok} elapsed_ms={ms} err={err or 'none'}")
+            self._emit_turn_trace("tier1_app", t1_ms=t1_ms + ms, total_ms=t1_ms + ms, skip="none" if ok else "error")
             if ok and not self.duplex:
                 await self._send_note(f"[Freefall note] Executed system control {intent.text}. Confirm briefly.")
             return
@@ -1121,13 +1327,23 @@ class LiveAgent:
             lines = instant.plan(intent, width, height)
         except instant.InstantError as exc:
             _log(f"route=instant kind={intent.kind} ok=False elapsed_ms=0 err={redact(str(exc))[:120]}")
+            self._emit_turn_trace("miss", t1_ms=t1_ms, skip="instant_error")
             return
-        result = await self.tool_act(lines, from_instant=True)
+        result = await self.tool_act(lines, from_instant=True, epoch=epoch)
+        if self._is_stale(epoch):
+            self._emit_turn_trace("tier1_app", t1_ms=t1_ms, skip="stale_turn")
+            return
         ms = round((self.s.clock.now() - t0) * 1000)
         ok = bool(result.get("ok", False))
         err = _sanitize_error(str(result.get("error", ""))) if not ok else "none"
         route = "dedup" if result.get("dedup") else "instant"
         _log(f"route={route} kind={intent.kind} ok={ok} elapsed_ms={ms} err={err}")
+        self._emit_turn_trace(
+            "tier1_app",
+            t1_ms=t1_ms + ms,
+            total_ms=t1_ms + ms,
+            skip="dedup" if result.get("dedup") else ("none" if ok else "error"),
+        )
         self.trace.append(
             {
                 "t": round(t0, 3),
@@ -1187,9 +1403,9 @@ class LiveAgent:
             {"t": round(t0, 3), "ms": round((done - t0) * 1000), "route": route, "tool": ev.name, "args": ev.args, "result": result}
         )
         err = _sanitize_error(str(result.get("error", ""))) if not ok else "none"
-        _log(
-            f"route={route} kind={ev.name} ok={ok} elapsed_ms={round((done - t0) * 1000)} err={err}"
-        )
+        elapsed_ms = round((done - t0) * 1000)
+        _log(f"route={route} kind={ev.name} ok={ok} elapsed_ms={elapsed_ms} err={err}")
+        self._emit_turn_trace("cloud", t3_ms=elapsed_ms, total_ms=elapsed_ms, skip="none" if ok else "error")
         await self._reply(ev, result)
 
     async def _reply(self, ev: LiveEvent, result: dict) -> None:
@@ -1231,6 +1447,8 @@ class LiveAgent:
         if m_bad := _BAD_AT_COORD_RX.match(line):
             x, y = m_bad.group(1), m_bad.group(2)
             return None, f"Invalid format {line!r}. Use: click {x} {y} or click @\"element label\""
+        if _OPEN_FLAG_A_RX.match(line):
+            return None, 'Do not pass shell flag -a to open. Write: open "App Name"'
         m_verb = _VERB.match(line)
         verb = VERB_ALIASES.get(m_verb.group(1).lower(), m_verb.group(1).lower()) if m_verb else ""
         resolved = line
@@ -1330,7 +1548,9 @@ class LiveAgent:
             return None
         return {"frontmost": post_front, "changed": post_front != pre_front}
 
-    async def tool_act(self, lines: list[str] | str = (), *, from_instant: bool = False) -> dict:
+    async def tool_act(
+        self, lines: list[str] | str = (), *, from_instant: bool = False, epoch: int | None = None
+    ) -> dict:
         if isinstance(lines, str):
             lines = [l for l in lines.splitlines() if l.strip()]
         if not lines:
@@ -1345,6 +1565,8 @@ class LiveAgent:
         last_verified: dict[str, Any] | None = None
         denials = self.denials
         async with self.act_lock:
+            if self._is_stale(epoch):
+                return {"ok": False, "done": done, "error": "stale_turn"}
             if not from_instant and self.denials != denials:
                 return {"ok": False, "done": done, "error": QUEUED_AFTER_DENY}
             if self._is_recent_dup(batch):
@@ -1360,11 +1582,15 @@ class LiveAgent:
                         "error": "busy: another action is running (task stop to cancel it)",
                     }
                 for idx, line in enumerate(batch):
+                    if self._is_stale(epoch):
+                        return {"ok": False, "done": done, "error": "stale_turn"}
                     self._in_instant_act = from_instant
                     try:
                         resolved, err = await self._resolve_line(line.strip())
                     finally:
                         self._in_instant_act = False
+                    if self._is_stale(epoch):
+                        return {"ok": False, "done": done, "error": "stale_turn"}
                     if err:
                         return {"ok": False, "done": done, "error": err}
                     pre_front = self._frontmost_app()

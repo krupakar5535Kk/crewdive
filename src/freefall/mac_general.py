@@ -13,11 +13,53 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from .mac_control import discover_mac_apps, resolve_installed_app
+
+_SE_COOLDOWN_S = 60.0
+_se_fail_count = 0
+_se_open_until = 0.0
+SYSTEM_EVENTS_GRANT_MSG = "Grant System Events under Privacy & Security → Automation for Freefall."
+_SE_AUTH_ERR_RX = re.compile(r"-1743|not\s+authoriz|not\s+allowed\s+to\s+send\s+apple\s+events|assistive\s+access", re.I)
+
+
+def system_events_breaker_state(*, now: float | None = None) -> dict[str, Any]:
+    ts = time.monotonic() if now is None else float(now)
+    rem = max(0.0, _se_open_until - ts)
+    return {
+        "open": rem > 0.0,
+        "consecutive_failures": _se_fail_count,
+        "cooldown_remaining_s": round(rem, 1),
+    }
+
+
+def reset_system_events_breaker() -> None:
+    global _se_fail_count, _se_open_until
+    _se_fail_count = 0
+    _se_open_until = 0.0
+
+
+def _check_se_breaker() -> str | None:
+    if system_events_breaker_state()["open"]:
+        return SYSTEM_EVENTS_GRANT_MSG
+    return None
+
+
+def _record_se_success() -> None:
+    reset_system_events_breaker()
+
+
+def _record_se_failure(stderr_text: str = "", *, timed_out: bool = False) -> str | None:
+    global _se_fail_count, _se_open_until
+    if timed_out or _SE_AUTH_ERR_RX.search(stderr_text or ""):
+        _se_fail_count += 1
+        _se_open_until = time.monotonic() + _SE_COOLDOWN_S
+        return SYSTEM_EVENTS_GRANT_MSG
+    return None
 
 _BAD_SHELL_CHARS = re.compile(r"[`$;|<>\\]|\$\(|&&")
 _FILLER_PREFIX = re.compile(
@@ -150,6 +192,8 @@ def run_menu_action(path: tuple[str, ...], *, confirmed: bool = False) -> tuple[
         return False, "invalid_menu_path"
     if is_destructive_menu_path(path) and not confirmed:
         return False, f"confirm_required:destructive_menu:{' > '.join(path)}"
+    if msg := _check_se_breaker():
+        return False, msg
     try:
         proc = subprocess.run(
             ["/usr/bin/osascript", "-e", _MENU_SCRIPT, "--", *path],
@@ -160,12 +204,16 @@ def run_menu_action(path: tuple[str, ...], *, confirmed: bool = False) -> tuple[
             text=True,
         )
     except subprocess.TimeoutExpired:
-        return False, "menu_timeout"
+        _record_se_failure(timed_out=True)
+        return False, SYSTEM_EVENTS_GRANT_MSG
     except OSError:
         return False, "menu_unavailable"
     out = proc.stdout.strip()
     if proc.returncode != 0:
+        if msg := _record_se_failure(proc.stderr or ""):
+            return False, msg
         return False, "menu_ax_error"
+    _record_se_success()
     if out == "not_found":
         return False, f"menu_item_not_found:{' > '.join(path)}"
     return True, None
@@ -365,6 +413,8 @@ def run_window_action(
             return False, "confirm_required:close_window", None
         return True, None, "press cmd+w"
     if wa.action == "hide_app":
+        if msg := _check_se_breaker():
+            return False, msg, None
         args = [wa.app] if wa.app else []
         try:
             proc = subprocess.run(
@@ -376,13 +426,19 @@ def run_window_action(
                 text=True,
             )
         except subprocess.TimeoutExpired:
-            return False, "window_timeout", None
+            _record_se_failure(timed_out=True)
+            return False, SYSTEM_EVENTS_GRANT_MSG, None
         except OSError:
             return False, "window_unavailable", None
         if proc.returncode != 0:
+            if msg := _record_se_failure(proc.stderr or ""):
+                return False, msg, None
             return False, "hide_failed", None
+        _record_se_success()
         return True, None, None
     if wa.action in ("maximize", "snap_left", "snap_right", "center"):
+        if msg := _check_se_breaker():
+            return False, msg, None
         bounds = screen_bounds if screen_bounds is not None else _read_visible_bounds()
         x, y, w, h = compute_window_frame(wa.action, bounds)
         try:
@@ -395,11 +451,15 @@ def run_window_action(
                 text=True,
             )
         except subprocess.TimeoutExpired:
-            return False, "window_timeout", None
+            _record_se_failure(timed_out=True)
+            return False, SYSTEM_EVENTS_GRANT_MSG, None
         except OSError:
             return False, "window_unavailable", None
         if proc.returncode != 0:
+            if msg := _record_se_failure(proc.stderr or ""):
+                return False, msg, None
             return False, "window_ax_error", None
+        _record_se_success()
         if proc.stdout.strip() == "no_window":
             return False, "no_window", None
         return True, None, None

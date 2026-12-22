@@ -1291,10 +1291,11 @@ class Session:
         `(True, "ambiguous:<short question>", ms)` immediately without guessing.
         Sensitive/destructive elements always stay gated on `SafetyGate`.
         """
+        from .. import instant
         from ..live.resolve import _is_sparse_chromium_ax, resolve_ax_candidates
         from ..mac_control import is_sensitive_ax, parse_ax_click
         from ..ocr_ground import find_text_via_ocr
-        from ..ui_aliases import record_alias
+        from ..ui_aliases import note_last_ui_resolution, record_alias
 
         label = parse_ax_click(text)
         active_mode = mode or self.mode
@@ -1302,9 +1303,14 @@ class Session:
             return False, None, 0
         if "ax.query" not in self.capabilities:
             return False, None, 0
-        t0 = time.monotonic()
         front = self.state.get("frontmost_app")
         app = self.target_app or (front if isinstance(front, str) else None)
+        # Strict precedence: never run AX/OCR for installed-app launch intents.
+        check_intent = instant.match(text, platform=getattr(self, "platform", None), app=app)
+        if check_intent is not None and check_intent.kind == "open":
+            return False, None, 0
+        t0 = time.monotonic()
+        self._last_ax_via = "ax"
         try:
             cands = await asyncio.wait_for(self.ax_query(), timeout=1.0)
         except Exception:
@@ -1323,13 +1329,26 @@ class Session:
         if res.get("status") == "miss":
             frame = self.ring.newest()
             if frame is not None:
+                win_rect = None
+                wins = getattr(self, "ax_windows", None)
+                if isinstance(wins, list) and wins and isinstance(wins[0], (list, tuple)) and len(wins[0]) == 4:
+                    win_rect = tuple(wins[0])
                 ocr_res = await asyncio.to_thread(
-                    find_text_via_ocr, label, getattr(frame, "jpeg", None), frame.width, frame.height
+                    find_text_via_ocr,
+                    label,
+                    getattr(frame, "jpeg", None),
+                    frame.width,
+                    frame.height,
+                    window_rect=win_rect,
+                    allow_accurate_retry=True,
                 )
                 if ocr_res and ocr_res.get("status") in ("match", "ambiguous"):
                     res = ocr_res
                     via = "ocr"
+        self._last_ax_via = via
         ms_lookup = round((time.monotonic() - t0) * 1000)
+        if self.live is not None and getattr(self.live, "heard_stop", False):
+            return False, None, ms_lookup
         if res.get("status") == "ambiguous":
             prompt = str(res.get("prompt") or "I found multiple matching options — which one?")
             log(f"route=ax_click kind=disambiguate ok=False elapsed_ms={ms_lookup} via={via} choices={len(res.get('choices') or ())}")
@@ -1337,7 +1356,7 @@ class Session:
         if res.get("status") != "match":
             return False, None, ms_lookup
         cand = res["candidate"]
-        if is_sensitive_ax(cand):
+        if res.get("sensitive") is True or is_sensitive_ax(cand):
             return False, None, ms_lookup
         cx = int(cand["x"] + cand["w"] / 2)
         cy = int(cand["y"] + cand["h"] / 2)
@@ -1354,7 +1373,14 @@ class Session:
         )
         ok = not failed and len(b.timings) >= 1
         if ok and resolved_label:
-            record_alias(app, label, resolved_label)
+            record_alias(
+                app,
+                label,
+                resolved_label,
+                precision_ratio=res.get("precision_ratio"),
+                verified=True,
+            )
+            note_last_ui_resolution(app, label, resolved_label, via)
         if self.live is None:
             log(f"route=ax_click kind=click ok={ok} via={via} elapsed_ms={ms} err={err or 'none'}")
         return True, err, ms

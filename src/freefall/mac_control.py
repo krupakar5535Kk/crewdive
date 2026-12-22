@@ -59,55 +59,39 @@ def discover_mac_apps(
     ttl_s: float = _APP_CACHE_TTL_S,
     now: float | None = None,
 ) -> dict[str, str]:
-    """Return lowercased app name/alias -> canonical installed `.app` name.
+    """Return normalized lowercased app name/alias -> canonical installed `.app` name."""
+    from .app_index import discover_canonical_apps
 
-    Uses a lightweight TTL + directory-mtime cache for the default dirs.
-    """
-    global _app_cache
-    scan_dirs = dirs if dirs is not None else APP_DIRS
-    use_cache = dirs is None
-    ts = time.monotonic() if now is None else now
-    mtimes = _dir_mtimes(scan_dirs)
-    if use_cache and _app_cache is not None:
-        cached_at, cached_mtimes, cached_map = _app_cache
-        if mtimes == cached_mtimes and 0 <= ts - cached_at <= ttl_s:
-            return dict(cached_map)
-
-    found: dict[str, str] = {}
-    canonical_low: dict[str, str] = {}
-    for d in scan_dirs:
-        try:
-            entries = os.scandir(d)
-        except OSError:
-            continue
-        with entries:
-            for entry in entries:
-                if not entry.name.endswith(".app"):
-                    continue
-                stem = entry.name[:-4].strip()
-                if not stem:
-                    continue
-                low = " ".join(stem.lower().split())
-                canonical_low.setdefault(low, stem)
-                found.setdefault(low, stem)
+    exact_m, base_m, _ = discover_canonical_apps(dirs=dirs, ttl_s=ttl_s, now=now)
+    merged = dict(base_m)
+    merged.update(exact_m)
+    # Keep spaced alias keys for callers doing literal `.get("google chrome")`.
     for alias, target in MAC_APP_ALIASES.items():
-        t_low = " ".join(target.lower().split())
-        if t_low in canonical_low:
-            found.setdefault(alias, canonical_low[t_low])
-    if use_cache:
-        _app_cache = (ts, mtimes, dict(found))
-    return found
+        if target in merged.values():
+            merged.setdefault(alias, target)
+    return merged
 
 
 def resolve_installed_app(name: str, apps: dict[str, str] | None = None) -> str | None:
-    """Resolve `name` strictly against discovered installed macOS `.app` names."""
+    """Resolve `name` strictly against canonical installed macOS `.app` names."""
+    from .app_index import normalize_app_key, resolve_app
+
     if not isinstance(name, str):
         return None
-    key = " ".join(name.strip().lower().removesuffix(".app").split())
-    if not key:
+    if apps is not None:
+        key = " ".join(name.strip().lower().removesuffix(".app").split())
+        if not key:
+            return None
+        if key in apps:
+            return apps[key]
+        nkey = normalize_app_key(name)
+        if not nkey:
+            return None
+        for k, v in apps.items():
+            if normalize_app_key(k) == nkey:
+                return v
         return None
-    table = apps if apps is not None else discover_mac_apps()
-    return table.get(key)
+    return resolve_app(name)
 
 
 # ------------------------------------------------------- system/media controls

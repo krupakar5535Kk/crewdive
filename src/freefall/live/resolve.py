@@ -258,14 +258,22 @@ def score_ui_candidate(
     # Tier 2: learned alias cache match.
     if alias_label and normalize_ui_text(alias_label) == nl:
         return min(0.96, 0.92 + max(0.0, role_bonus))
-    # Exact phrase containment (e.g. "log in" inside "log in now").
-    if len(nt) >= 3 and (nt in nl or nl in nt):
-        return min(0.90, 0.84 + role_bonus)
 
     tt = set(nt.split())
     lt = set(nl.split())
     inter = len(tt & lt)
     union = max(1, len(tt | lt))
+    coverage = inter / max(1, len(lt))
+    # Precision guard: prevent short queries (e.g. "antigravity", "notes", "claude")
+    # from auto-clicking long multi-word sidebar titles ("Antigravity student plan details").
+    low_precision = len(lt) >= 2 and coverage < 0.55
+
+    # Exact phrase containment (guarded when candidate is much longer than query).
+    if len(nt) >= 3 and (nt in nl or nl in nt):
+        if low_precision and len(lt) >= 3:
+            return 0.42
+        return min(0.90, 0.84 + role_bonus)
+
     jaccard = inter / union
     # Synonym group bonus: "continue with login" matches "Log in", "Continue with Google", "Continue with Apple".
     tg = _synonym_groups_for(nt)
@@ -276,9 +284,23 @@ def score_ui_candidate(
     base = max(jaccard * 0.85, seq_ratio * 0.78)
     if syn_hit:
         base = max(base, 0.68 + (0.08 if inter > 0 else 0.0))
+    if low_precision and not (syn_hit and len(tt) >= 2 and len(lt) <= 3):
+        base = min(base, 0.42)
     if base < 0.35:
         return 0.0
     return max(0.0, min(0.88, base + role_bonus))
+
+
+def candidate_precision_ratio(target: str, label: str) -> float:
+    nt = normalize_ui_text(target)
+    nl = normalize_ui_text(label)
+    if not nt or not nl:
+        return 0.0
+    if nt == nl:
+        return 1.0
+    tt = set(nt.split())
+    lt = set(nl.split())
+    return len(tt & lt) / max(1, len(lt))
 
 
 def format_ambiguity_prompt(choices: list[str]) -> str:
@@ -318,7 +340,14 @@ def resolve_ax_candidates(
     top_score, top_c, top_lbl = scored[0]
     if top_score >= 0.94 and (len(scored) == 1 or top_score - scored[1][0] >= 0.05):
         via = "alias" if (alias_label and normalize_ui_text(alias_label) == normalize_ui_text(top_lbl)) else "ax"
-        return {"status": "match", "candidate": top_c, "score": top_score, "label": top_lbl, "via": via}
+        return {
+            "status": "match",
+            "candidate": top_c,
+            "score": top_score,
+            "label": top_lbl,
+            "via": via,
+            "precision_ratio": candidate_precision_ratio(target, top_lbl),
+        }
     # Group distinct competing labels within tie_margin for immediate spoken disambiguation.
     seen_labels: set[str] = set()
     close: list[tuple[float, dict[str, Any], str]] = []
@@ -340,7 +369,14 @@ def resolve_ax_candidates(
             "prompt": format_ambiguity_prompt(choices),
         }
     via = "alias" if (alias_label and normalize_ui_text(alias_label) == normalize_ui_text(top_lbl)) else "ax"
-    return {"status": "match", "candidate": top_c, "score": top_score, "label": top_lbl, "via": via}
+    return {
+        "status": "match",
+        "candidate": top_c,
+        "score": top_score,
+        "label": top_lbl,
+        "via": via,
+        "precision_ratio": candidate_precision_ratio(target, top_lbl),
+    }
 
 
 def _is_sparse_chromium_ax(candidates: list[dict[str, Any]] | None, app: str | None = None) -> bool:

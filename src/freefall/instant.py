@@ -606,7 +606,7 @@ def match(
         name = re.sub(r"^(the|my)\s+", "", rest, flags=re.I).strip()
         name = re.sub(r"\s(app|application)$", "", name, flags=re.I).strip()
         name = re.sub(r"\sfolder$", "", name, flags=re.I).strip()
-        name = re.sub(r"\s(once|right now|quickly|bro)$", "", name, flags=re.I).strip()
+        name = re.sub(r"\s(once|now|right now|quickly|bro)$", "", name, flags=re.I).strip()
         if (
             not name
             or len(name) > MAX_OPEN_CHARS
@@ -615,6 +615,18 @@ def match(
             or _ARTICLE.match(name)
             or _TASKY.search(name)
             or name.lower() in {"tab", "window", "it", "this", "that", "up", "a new tab", "new tab"}
+        ):
+            return None
+        # Exact installed-app match wins even when an app name contains a word like "chat" ("open chat gpt").
+        # Preserve literal `.app` suffixes for upstream open-links contracts ("open Safari.app").
+        if resolve_platform(platform) == "macos" and not name.lower().endswith(".app"):
+            if exact_app := resolve_installed_app(name):
+                return Intent("open", text=exact_app)
+        # Explicit UI qualifiers ("open the anti-gravity student plan chat") stay on UI path.
+        if re.search(
+            r"\b(?:chat|link|tab|item|message|conversation|sidebar|menu|file|folder|button|page|settings?|plan|details|result|video|email|doc|document)\b",
+            name,
+            re.I,
         ):
             return None
         return Intent("open", text=_resolve_app_target(name, platform))
