@@ -20,16 +20,16 @@ Most desktop voice agents run into one of two walls: either they live inside clo
 
 ### How It Works in Practice
 
-- **Whole-Mac App & Window Control:** Launches and switches installed macOS apps directly across `/Applications`, `/System/Applications`, `/System/Applications/Utilities`, and `~/Applications` (cached with TTL + mtime checks) without hunting for Dock icons or stalling in vision loops.
-- **Fast Accessibility Clicking (`ax_click`):** Matches unique, non-sensitive UI controls via the macOS Accessibility tree (`ax.query`) first, reserving cloud vision for ambiguous or multi-step visual tasks.
-- **Voice Typing, Shortcuts & System Control:** Dictates text verbatim into focused inputs (redacting typed payloads from logs), triggers everyday macOS keyboard macros, and handles allowlisted volume/media commands (`shell=False`, strict `0..100` bounds).
-- **Live Voice + Cloud Vision Fallback:** Pairs Gemini Live (`gemini-live:gemini-live-1`, with opt-in `gemini-duplex:gemini-live-duplex-1`) with a fast cloud vision planner (`gemini:gemini-3.1-flash-lite`) for complex visual instructions, keeping full multi-step requests intact instead of truncating them.
-- **Safety-First by Design:** Keeps `SafetyGate`, password-field masking, voice confirmations (`"yes"` / `"no"`) for active pending prompts, and explicit operating modes (**Dry-run**, **Background**, **Drive**, and **Guide**) active across workflows.
+- **4-Tier Hybrid Execution Stack:** Routes spoken commands through **Tier 1** (`Instant OS` — apps, `AXMenuBar` menus, Dock/menu-bar-aware `NSScreen.visibleFrame` window snapping, safe user-dir Finder ops, optional `~/.config/freefall/shortcuts.toml`), **Tier 2** (`Fuzzy/Synonym AX + Disambiguation` — role-aware matching with instant choice prompts on close auth/UI ties), **Tier 3** (`On-Device OCR` — optional macOS `Vision` hook when `pyobjc-framework-Vision` is installed), and **Tier 4** (`Cloud Vision` fallback for complex visual tasks).
+- **Local Self-Learning Alias Cache:** Saves verified, non-sensitive `(app, spoken_phrase) -> resolved_ax_label` hits locally to `~/.freefall/ui_aliases.json` (`chmod 600`, atomic write, bounded LRU) so repeated phrases resolve in milliseconds while password/destructive/query-string labels are skipped.
+- **Jitter-Buffered Live Audio (`AVAudioSourceNode`):** Streams 24 kHz Gemini Live voice off `@MainActor` through an adaptive `PCMJitterRingBuffer` (`240 ms` base / `450 ms` max) with linear `24 → 48 kHz` resampling, `6 ms` underrun fade, and best-effort macOS Voice Processing / AEC.
+- **Voice Typing, Shortcuts & System Control:** Dictates text verbatim into focused inputs (redacting typed payloads from logs), triggers everyday macOS keyboard macros, performs single-shot smart focus recovery on unambiguous non-secure inputs, and handles allowlisted volume/media commands (`shell=False`, strict `0..100` bounds).
+- **Safety-First by Design:** Keeps `SafetyGate`, password-field masking, frame-hold privacy checks, voice confirmations (`"yes"` / `"no"`) for active pending prompts, and explicit operating modes (**Dry-run**, **Background**, **Drive**, and **Guide**) active across workflows.
 
 ### Built for Speed, Tested Transparently
 
 - Verified on a 2019 Intel MacBook Pro (`x86_64`, `i7-9750H`, 16 GB RAM, `macOS 26.6.2`, Build `25G83`): in local control-socket tests, direct app launch (`Open Notes`) completed in **175 ms** (`98 ms` Brain) and Accessibility clicking (`ax_click`) completed in **194 ms** (`80 ms` Brain) compared with **12,061 ms** for the multi-turn vision loop.
-- **Current status:** Control-socket automation and the 14-file pytest suite (**516 passed**) are verified. End-to-end live-microphone benchmarking, `VoicePlayer` audio jitter pre-buffering (a Swift change in `LiveSupport.swift`), and optional visible agent-cursor polish in **Drive** mode are next on the roadmap.
+- **Current status:** Jitter-buffered Live audio (`AVAudioSourceNode`), whole-Mac menu/window/file control, optional `shortcuts.toml`, fuzzy/synonym AX disambiguation, local alias caching, and the optional `Vision` OCR interface stub are implemented and covered by Swift + Python test suites. Real-mic end-to-end tests are active; `pyobjc-framework-Vision` is optional and not installed by default.
 
 ## Architecture
 

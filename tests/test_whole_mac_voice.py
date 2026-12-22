@@ -560,18 +560,32 @@ def test_hybrid_vad_audio_stream_end_and_adaptive_resolve_wait():
         await agent._audio()
         assert backend.send_audio_end.await_count == 0
 
-        # Speech followed by 0.30 s silence (< 0.50 s) must NOT flush early.
+        # Default hybrid_vad_end is False on gemini-live-1 (never splits mid-sentence pauses).
         agent.feed_audio(loud)
-        now[0] = 10.30
+        now[0] = 12.00
         agent.feed_audio(quiet)
         agent.feed_audio(None)
         await agent._audio()
         assert backend.send_audio_end.await_count == 0
 
-        # Silence reaching 0.55 s (>= 0.50 s) flushes ONCE, then stays latched.
-        now[0] = 10.55
+        # When explicitly opted in, still requires >= 0.90 s silence.
+        agent.hybrid_vad_end = True
+        agent.hybrid_vad_silence_s = 0.90
+
+        # Speech followed by 0.50 s silence (< 0.90 s) must NOT flush early.
+        agent.feed_audio(loud)
+        agent.feed_audio(None)
+        await agent._audio()
+        now[0] = 12.50
         agent.feed_audio(quiet)
-        now[0] = 11.20
+        agent.feed_audio(None)
+        await agent._audio()
+        assert backend.send_audio_end.await_count == 0
+
+        # Silence reaching 1.00 s (>= 0.90 s) flushes ONCE, then stays latched.
+        now[0] = 13.00
+        agent.feed_audio(quiet)
+        now[0] = 13.80
         agent.feed_audio(quiet)
         agent.feed_audio(None)
         await agent._audio()
@@ -582,7 +596,7 @@ def test_hybrid_vad_audio_stream_end_and_adaptive_resolve_wait():
         agent.feed_audio(None)
         await agent._audio()
         await agent._on_event(LiveEvent("activity", active=False))
-        now[0] = 12.50
+        now[0] = 15.50
         agent.feed_audio(quiet)
         agent.feed_audio(None)
         await agent._audio()
@@ -591,7 +605,7 @@ def test_hybrid_vad_audio_stream_end_and_adaptive_resolve_wait():
         # Full-duplex backend never sends audio_stream_end.
         agent.duplex = True
         agent.feed_audio(loud)
-        now[0] = 14.00
+        now[0] = 17.50
         agent.feed_audio(quiet)
         agent.feed_audio(None)
         await agent._audio()

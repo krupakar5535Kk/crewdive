@@ -1285,12 +1285,16 @@ class Session:
         await self.publish_tasks()
 
     async def try_ax_click(self, text: str, *, mode: str | None = None, decider=None) -> tuple[bool, str | None, int]:
-        """Try resolving `click/tap/press/focus <label>` via fresh AX controls before vision.
+        """4-tier click resolution: learned alias -> fuzzy/synonym AX -> on-device OCR -> cloud fallback.
 
-        Returns `(handled, error_or_none, elapsed_ms)`. When `handled` is False,
-        the caller should fall through to the cloud planner with the full request.
+        Returns `(handled, error_or_none, elapsed_ms)`. Ambiguous matches return
+        `(True, "ambiguous:<short question>", ms)` immediately without guessing.
+        Sensitive/destructive elements always stay gated on `SafetyGate`.
         """
-        from ..mac_control import parse_ax_click, select_unique_ax
+        from ..live.resolve import _is_sparse_chromium_ax, resolve_ax_candidates
+        from ..mac_control import is_sensitive_ax, parse_ax_click
+        from ..ocr_ground import find_text_via_ocr
+        from ..ui_aliases import record_alias
 
         label = parse_ax_click(text)
         active_mode = mode or self.mode
@@ -1299,16 +1303,45 @@ class Session:
         if "ax.query" not in self.capabilities:
             return False, None, 0
         t0 = time.monotonic()
+        front = self.state.get("frontmost_app")
+        app = self.target_app or (front if isinstance(front, str) else None)
         try:
-            cands = await asyncio.wait_for(self.ax_query(), timeout=1.2)
+            cands = await asyncio.wait_for(self.ax_query(), timeout=1.0)
         except Exception:
-            return False, None, round((time.monotonic() - t0) * 1000)
-        if not cands:
-            return False, None, round((time.monotonic() - t0) * 1000)
-        hit = select_unique_ax(label, cands)
-        if hit is None:
-            return False, None, round((time.monotonic() - t0) * 1000)
-        cx, cy, _ = hit
+            cands = None
+        # Self-healing Chromium/Electron retry once (<= 250 ms) when AX tree is sparse.
+        if _is_sparse_chromium_ax(cands, app):
+            await asyncio.sleep(0.20)
+            try:
+                retried = await asyncio.wait_for(self.ax_query(), timeout=0.6)
+                if retried:
+                    cands = retried
+            except Exception:
+                pass
+        res = resolve_ax_candidates(label, cands, app=app)
+        via = str(res.get("via") or "ax")
+        if res.get("status") == "miss":
+            frame = self.ring.newest()
+            if frame is not None:
+                ocr_res = await asyncio.to_thread(
+                    find_text_via_ocr, label, getattr(frame, "jpeg", None), frame.width, frame.height
+                )
+                if ocr_res and ocr_res.get("status") in ("match", "ambiguous"):
+                    res = ocr_res
+                    via = "ocr"
+        ms_lookup = round((time.monotonic() - t0) * 1000)
+        if res.get("status") == "ambiguous":
+            prompt = str(res.get("prompt") or "I found multiple matching options — which one?")
+            log(f"route=ax_click kind=disambiguate ok=False elapsed_ms={ms_lookup} via={via} choices={len(res.get('choices') or ())}")
+            return True, f"ambiguous:{prompt}", ms_lookup
+        if res.get("status") != "match":
+            return False, None, ms_lookup
+        cand = res["candidate"]
+        if is_sensitive_ax(cand):
+            return False, None, ms_lookup
+        cx = int(cand["x"] + cand["w"] / 2)
+        cy = int(cand["y"] + cand["h"] / 2)
+        resolved_label = str(res.get("label") or cand.get("label") or cand.get("title") or "").strip()
         line = f"click {cx} {cy}"
         b = self.brain(decider=decider, model=NoModel())
         await b.raw([line], stop_on_error=True)
@@ -1320,7 +1353,10 @@ class Session:
             else None
         )
         ok = not failed and len(b.timings) >= 1
-        log(f"route=ax_click kind=click ok={ok} elapsed_ms={ms} err={err or 'none'}")
+        if ok and resolved_label:
+            record_alias(app, label, resolved_label)
+        if self.live is None:
+            log(f"route=ax_click kind=click ok={ok} via={via} elapsed_ms={ms} err={err or 'none'}")
         return True, err, ms
 
     def start_ax_click(self, text: str, mode=None, decider=None, user=False):

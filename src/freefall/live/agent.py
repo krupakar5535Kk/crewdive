@@ -65,9 +65,10 @@ Tools:
     open "Notes"       open "https://..."
     click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
     type "hello"       press return        press {"ctrl" if sys.platform == "win32" else "cmd"}+c       press {"ctrl" if sys.platform == "win32" else "cmd"}+v       wait 300
-  FORBIDDEN in act(lines): NEVER write `click @400,200` / `@x,y`, NEVER write shell commands, NEVER invent verbs.
+  FORBIDDEN in act(lines): NEVER write `click @400,200` / `click @(400, 200)` / `@x,y`, NEVER write shell commands, NEVER invent verbs. Write brackets literally: `press cmd+[` (NOT `cmd+bracketleft`).
   Prefer open for apps and sites (one fast step): e.g. open "Notes", open "Claude" (or open "https://claude.ai/" if absent), open "Google Chrome" then open "https://www.youtube.com/results?search_query=best+music". Never use Spotlight/clicking Dock when open works.
   If a tool returns dedup=true ("already executed"), do NOT retry, re-type, or open duplicate tabs — just confirm briefly.
+  If a click returns ambiguous=true with `choices`, ask the user that short question naming those options immediately — do NOT guess or retry blindly.
   If `type` or `press return` is denied with "focused element is unknown", STOP retrying it in a loop! Either click the visible input box once (`click @"input field"`) or ask the user once to focus it or say yes to continue.
   @"target" is a short description of a visible element ("search field", "Search button", "Ask anything"); Freefall locates it via Accessibility first. A ref from find (@t1) also works. Never write raw `@x,y` coordinates.
   To fill a field: click @"the field", then type "text", then press return if it should submit.
@@ -83,7 +84,7 @@ Tools:
 If a tool fails, fix it once or tell the user in a few words. If the user corrects you, follow the correction. Spelled letters ("J E V") mean that exact word."""
 
 INSTANT_DEDUP_S = 6.0
-HYBRID_VAD_SILENCE_S = 0.50
+HYBRID_VAD_SILENCE_S = 0.90
 RESOLVE_WAIT_IDLE_S = 0.50
 RESOLVE_WAIT_AFTER_ACT_S = 1.50
 RESOLVE_SETTLE_WINDOW_S = 2.0
@@ -92,7 +93,7 @@ _TYPE_ARG_RX = re.compile(r'^(type\s+)"(?:\\.|[^"\\])*"', re.I)
 _TYPE_ANYWHERE_RX = re.compile(r'\b(type|dictate|write|find)\s+"((?:\\.|[^"\\])*)"', re.I)
 _SPOKEN_TYPE_RX = re.compile(r"^\s*(?:type|write|dictate|enter\s+text)\s+.+$", re.I)
 _BAD_AT_COORD_RX = re.compile(
-    r"^\s*(?:click|double|double_click|right_click|move|hover|scroll)\s+@\s*(-?\d+)\s*,\s*(-?\d+)",
+    r"^\s*(?:click|double|double_click|right_click|move|hover|scroll)\s+@\(?\s*(-?\d+)\s*,\s*(-?\d+)\s*\)?",
     re.I,
 )
 FOCUS_UNKNOWN_HINT = (
@@ -408,6 +409,17 @@ class LiveAgent:
         self._audio_last_t: float | None = None
         self._audio_dt_ms: list[float] = []
         self._last_frontmost_app: str | None = None
+        cfg = getattr(session, "cfg", None)
+        # Opt-in client audioStreamEnd backstop; default False on gemini-live-1
+        # where server silenceDurationMs is already 300 ms.
+        raw_end = getattr(cfg, "live_hybrid_vad_end", False)
+        self.hybrid_vad_end = raw_end is True
+        raw_sil = getattr(cfg, "live_hybrid_vad_silence_s", HYBRID_VAD_SILENCE_S)
+        self.hybrid_vad_silence_s = (
+            max(0.90, float(raw_sil))
+            if isinstance(raw_sil, (int, float)) and not isinstance(raw_sil, bool)
+            else HYBRID_VAD_SILENCE_S
+        )
 
     # ---------------------------------------------------------------- context & telemetry
     def _frontmost_app(self) -> str | None:
@@ -524,10 +536,11 @@ class LiveAgent:
                 self._audio_speech_open = True
                 self._audio_end_sent = False
             elif (
-                not self.duplex
+                getattr(self, "hybrid_vad_end", False)
+                and not self.duplex
                 and getattr(self, "_audio_speech_open", False)
                 and not getattr(self, "_audio_end_sent", False)
-                and now - self.last_voice_t >= HYBRID_VAD_SILENCE_S
+                and now - self.last_voice_t >= getattr(self, "hybrid_vad_silence_s", HYBRID_VAD_SILENCE_S)
             ):
                 end_fn = getattr(self.backend, "send_audio_end", None)
                 if callable(end_fn):
@@ -1049,7 +1062,16 @@ class LiveAgent:
 
     async def _run_hybrid_ax_click(self, text: str) -> None:
         t0 = self.s.clock.now()
+        status_task: asyncio.Task | None = None
+
+        async def _emit_working_later() -> None:
+            await asyncio.sleep(0.40)
+            emit_fn = getattr(self.s, "emit", None)
+            if callable(emit_fn):
+                await emit_fn("computer.label.updated", label="Working")
+
         try:
+            status_task = asyncio.create_task(_emit_working_later())
             async with self.act_lock:
                 with self.s.live_turn() as held:
                     if not held:
@@ -1058,7 +1080,17 @@ class LiveAgent:
         except Exception as exc:
             _log(f"route=ax_click kind=click ok=False elapsed_ms=0 err={redact(str(exc))[:120]}")
             return
+        finally:
+            if status_task is not None and not status_task.done():
+                status_task.cancel()
         if not handled:
+            return
+        if isinstance(err, str) and err.startswith("ambiguous:"):
+            prompt = err.removeprefix("ambiguous:").strip()
+            _log(f"route=ax_click kind=disambiguate ok=False elapsed_ms={ms} err=ambiguous")
+            self.trace.append({"t": round(t0, 3), "ms": ms, "route": "ax_click", "ok": False, "error": "ambiguous"})
+            if not self.duplex:
+                await self._send_note(f"[Freefall note] {prompt} Ask the user briefly without retrying.")
             return
         ok = err is None
         _log(f"route=ax_click kind=click ok={ok} elapsed_ms={ms} err={redact(err or 'none')[:120]}")

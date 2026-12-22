@@ -272,8 +272,37 @@ _HIDE_PROC_SCRIPT = """on run argv
 end run"""
 
 
+def nsscreen_visible_to_quartz(
+    visible_frame: tuple[float, float, float, float],
+    screen_frame: tuple[float, float, float, float],
+) -> tuple[int, int, int, int]:
+    """Convert AppKit `NSScreen.visibleFrame` (bottom-left) to Quartz top-left `(x, y, w, h)`."""
+    vx, vy, vw, vh = visible_frame
+    _sx, sy, _sw, sh = screen_frame
+    qx = int(round(vx))
+    qy = int(round((sy + sh) - (vy + vh)))
+    qw = max(1, int(round(vw)))
+    qh = max(1, int(round(vh)))
+    return (qx, max(0, qy), qw, qh)
+
+
 def _read_visible_bounds() -> tuple[int, int, int, int]:
-    """Read main display bounds via CoreGraphics (zero Finder Automation prompt)."""
+    """Read `NSScreen.mainScreen().visibleFrame()` (Dock & menu-bar aware), with safe fallback."""
+    try:
+        import AppKit  # type: ignore
+
+        scr = AppKit.NSScreen.mainScreen()
+        if scr is not None:
+            vf = scr.visibleFrame()
+            sf = scr.frame()
+            qx, qy, qw, qh = nsscreen_visible_to_quartz(
+                (vf.origin.x, vf.origin.y, vf.size.width, vf.size.height),
+                (sf.origin.x, sf.origin.y, sf.size.width, sf.size.height),
+            )
+            if qw >= 320 and qh >= 240:
+                return (qx, qy, qw, qh)
+    except Exception:
+        pass
     try:
         import ctypes
         import ctypes.util

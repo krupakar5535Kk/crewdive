@@ -13,6 +13,7 @@ target and this module finds it.
 from __future__ import annotations
 
 import asyncio
+import difflib
 import re
 import time
 from dataclasses import dataclass
@@ -191,6 +192,165 @@ def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tup
     if i >= len(group):
         return None
     return group[i], best
+
+
+# ----------------------------------------- fuzzy + synonym + alias resolver
+UI_SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("log in", "login", "sign in", "signin", "continue"),
+    ("sign up", "signup", "create account", "register", "join"),
+    ("search", "find", "ask anything", "ask", "query"),
+    ("settings", "preferences", "options", "config"),
+    ("close", "dismiss", "cancel", "done"),
+    ("submit", "send", "go", "next", "continue", "confirm"),
+)
+_CLICKABLE_ROLES = BUTTON_ROLES | {"AXButton", "AXLink", "AXMenuItem", "AXTab"}
+_UI_FILLER_WORDS = frozenset({"click", "tap", "press", "focus", "the", "a", "an", "on", "button", "link", "please"})
+_CHROMIUM_APP_HINTS = ("chrome", "chromium", "edge", "brave", "arc", "chatgpt", "claude", "antigravity", "code", "electron")
+
+
+def normalize_ui_text(text: str | None) -> str:
+    if not isinstance(text, str):
+        return ""
+    raw = re.sub(r"[^a-z0-9\s]+", " ", text.lower())
+    toks = [t for t in raw.split() if t and t not in _UI_FILLER_WORDS]
+    return " ".join(toks)
+
+
+def _candidate_label(c: dict[str, Any]) -> str:
+    return str(next((c[k] for k in ("label", "title", "placeholder", "id") if c.get(k)), "")).strip()
+
+
+def _synonym_groups_for(norm_text: str) -> set[int]:
+    groups: set[int] = set()
+    if not norm_text:
+        return groups
+    for idx, grp in enumerate(UI_SYNONYM_GROUPS):
+        for term in grp:
+            if re.search(rf"(?:^|\s){re.escape(term)}(?:\s|$)", norm_text):
+                groups.add(idx)
+                break
+    return groups
+
+
+def score_ui_candidate(
+    target: str,
+    candidate: dict[str, Any],
+    *,
+    alias_label: str | None = None,
+) -> float:
+    """Role-aware fuzzy + synonym + alias confidence in `[0.0, 1.0]`."""
+    if not isinstance(candidate, dict) or candidate.get("w", 1) <= 0 or candidate.get("h", 1) <= 0:
+        return 0.0
+    label = _candidate_label(candidate)
+    if not label:
+        return 0.0
+    nt = normalize_ui_text(target)
+    nl = normalize_ui_text(label)
+    if not nt or not nl:
+        return 0.0
+
+    role = str(candidate.get("role") or "")
+    role_bonus = 0.04 if role in _CLICKABLE_ROLES else (-0.08 if role not in INTERACTIVE else 0.0)
+
+    # Tier 1: exact normalized label match.
+    if nt == nl:
+        return min(1.0, 0.96 + max(0.0, role_bonus))
+    # Tier 2: learned alias cache match.
+    if alias_label and normalize_ui_text(alias_label) == nl:
+        return min(0.96, 0.92 + max(0.0, role_bonus))
+    # Exact phrase containment (e.g. "log in" inside "log in now").
+    if len(nt) >= 3 and (nt in nl or nl in nt):
+        return min(0.90, 0.84 + role_bonus)
+
+    tt = set(nt.split())
+    lt = set(nl.split())
+    inter = len(tt & lt)
+    union = max(1, len(tt | lt))
+    jaccard = inter / union
+    # Synonym group bonus: "continue with login" matches "Log in", "Continue with Google", "Continue with Apple".
+    tg = _synonym_groups_for(nt)
+    lg = _synonym_groups_for(nl)
+    syn_hit = bool(tg & lg)
+    seq_ratio = difflib.SequenceMatcher(None, nt, nl).ratio()
+
+    base = max(jaccard * 0.85, seq_ratio * 0.78)
+    if syn_hit:
+        base = max(base, 0.68 + (0.08 if inter > 0 else 0.0))
+    if base < 0.35:
+        return 0.0
+    return max(0.0, min(0.88, base + role_bonus))
+
+
+def format_ambiguity_prompt(choices: list[str]) -> str:
+    clean = [c.strip() for c in choices if c and c.strip()][:3]
+    if not clean:
+        return "I found multiple matching buttons — which one?"
+    if len(clean) == 1:
+        return f"Did you mean {clean[0]}?"
+    if len(clean) == 2:
+        return f"I see {clean[0]} and {clean[1]} — which one?"
+    return f"I see {clean[0]}, {clean[1]}, and {clean[2]} — which one?"
+
+
+def resolve_ax_candidates(
+    target: str,
+    candidates: list[dict[str, Any]] | None,
+    *,
+    app: str | None = None,
+    alias_path=None,
+    min_score: float = 0.58,
+    tie_margin: float = 0.14,
+) -> dict[str, Any]:
+    """Classify AX/OCR candidates as unique `match`, `ambiguous`, or `miss`."""
+    from ..ui_aliases import lookup_alias
+
+    if not target or not candidates:
+        return {"status": "miss"}
+    alias_label = lookup_alias(app, normalize_ui_text(target), path=alias_path)
+    scored: list[tuple[float, dict[str, Any], str]] = []
+    for c in candidates:
+        sc = score_ui_candidate(target, c, alias_label=alias_label)
+        if sc >= min_score:
+            scored.append((sc, c, _candidate_label(c)))
+    if not scored:
+        return {"status": "miss"}
+    scored.sort(key=lambda item: (item[0], bool(item[1].get("layer")), item[1].get("role") in _CLICKABLE_ROLES), reverse=True)
+    top_score, top_c, top_lbl = scored[0]
+    if top_score >= 0.94 and (len(scored) == 1 or top_score - scored[1][0] >= 0.05):
+        via = "alias" if (alias_label and normalize_ui_text(alias_label) == normalize_ui_text(top_lbl)) else "ax"
+        return {"status": "match", "candidate": top_c, "score": top_score, "label": top_lbl, "via": via}
+    # Group distinct competing labels within tie_margin for immediate spoken disambiguation.
+    seen_labels: set[str] = set()
+    close: list[tuple[float, dict[str, Any], str]] = []
+    for sc, c, lbl in scored:
+        key = normalize_ui_text(lbl)
+        if not key or key in seen_labels:
+            continue
+        if top_score - sc <= tie_margin:
+            seen_labels.add(key)
+            close.append((sc, c, lbl))
+        if len(close) >= 3:
+            break
+    if len(close) >= 2:
+        choices = [lbl for _, _, lbl in close]
+        return {
+            "status": "ambiguous",
+            "choices": choices,
+            "candidates": [c for _, c, _ in close],
+            "prompt": format_ambiguity_prompt(choices),
+        }
+    via = "alias" if (alias_label and normalize_ui_text(alias_label) == normalize_ui_text(top_lbl)) else "ax"
+    return {"status": "match", "candidate": top_c, "score": top_score, "label": top_lbl, "via": via}
+
+
+def _is_sparse_chromium_ax(candidates: list[dict[str, Any]] | None, app: str | None = None) -> bool:
+    """True when a likely Chromium/Electron window returned sparse web AX controls."""
+    if app and not any(h in app.lower() for h in _CHROMIUM_APP_HINTS):
+        return False
+    if not candidates:
+        return True
+    interactive = sum(1 for c in candidates if isinstance(c, dict) and c.get("role") in INTERACTIVE)
+    return len(candidates) <= 2 or interactive == 0
 
 
 class ProviderGrounder:
@@ -374,6 +534,16 @@ class Resolver:
                 self.stats["ax_choice"] += 1
                 return self._found(c, "ax+choice", t0, 0.8)
         frame = self.frame()
+        if frame is not None:
+            from ..ocr_ground import find_text_via_ocr
+
+            ocr_res = await asyncio.to_thread(
+                find_text_via_ocr, target, getattr(frame, "jpeg", None), frame.width, frame.height
+            )
+            if ocr_res and ocr_res.get("status") == "match":
+                cand = ocr_res["candidate"]
+                self.stats["grounder"] += 1
+                return self._found(cand, "ocr", t0, float(ocr_res.get("score") or 0.7))
         if self.grounder is not None and frame is not None:
             try:
                 async with asyncio.timeout(15):
