@@ -29,7 +29,7 @@ Most desktop voice agents run into one of two walls: either they live inside clo
 ### Built for Speed, Tested Transparently
 
 - Verified on a 2019 Intel MacBook Pro (`x86_64`, `i7-9750H`, 16 GB RAM, `macOS 26.6.2`, Build `25G83`): in local control-socket tests, direct app launch (`Open Notes`) completed in **175 ms** (`98 ms` Brain) and Accessibility clicking (`ax_click`) completed in **194 ms** (`80 ms` Brain) compared with **12,061 ms** for the multi-turn vision loop.
-- **Current status:** Jitter-buffered Live audio (`AVAudioSourceNode`), whole-Mac menu/window/file control, optional `shortcuts.toml`, fuzzy/synonym AX disambiguation, local alias caching, and the optional `Vision` OCR interface stub are implemented and covered by Swift + Python test suites. Real-mic end-to-end tests are active; `pyobjc-framework-Vision` is optional and not installed by default.
+- **Current status:** Jitter-buffered Live audio (`AVAudioSourceNode`), whole-Mac menu/window/file control, optional `shortcuts.toml`, fuzzy/synonym AX disambiguation, local alias caching, and Tier 3 on-device macOS `Vision` OCR (`pip install -e '.[ocr-macos]'`, **52.3 ms** warm @ `1280×800` / **69.5 ms** warm @ `2048×1280` in `fast` mode on synthetic `i7-9750H` Intel login images; clean no-op when absent) are implemented and covered by Swift + Python test suites. Real-mic end-to-end tests are active.
 
 ## Architecture
 
