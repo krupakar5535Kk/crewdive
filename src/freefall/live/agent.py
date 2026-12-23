@@ -1504,7 +1504,8 @@ class LiveAgent:
         if not callable(ax_fn):
             return False, None, FOCUS_UNKNOWN_HINT
         try:
-            cands = await asyncio.wait_for(ax_fn(), timeout=0.45)
+            async with asyncio.timeout(0.45):
+                cands = await ax_fn()
         except Exception:
             return False, None, FOCUS_UNKNOWN_HINT
         status_f, el, prompt = await _to_thread(

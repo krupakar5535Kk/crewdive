@@ -457,7 +457,7 @@ def test_a_line_that_may_bring_another_app_forward_ends_the_exemption(monkeypatc
         monkeypatch,
         [NOTE, LINK],
         ['click 100 78\nclick 20 78\ntype "omw"\npress return\ndone "x"\n'],
-        task="Write omw",
+        task="Write omw in Notes",
         decider="fake",
         risk=0.1,
         states=[state("com.apple.Notes")],

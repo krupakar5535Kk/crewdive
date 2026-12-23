@@ -1312,14 +1312,16 @@ class Session:
         t0 = time.monotonic()
         self._last_ax_via = "ax"
         try:
-            cands = await asyncio.wait_for(self.ax_query(), timeout=1.0)
+            async with asyncio.timeout(1.0):
+                cands = await self.ax_query()
         except Exception:
             cands = None
         # Self-healing Chromium/Electron retry once (<= 250 ms) when AX tree is sparse.
         if _is_sparse_chromium_ax(cands, app):
             await asyncio.sleep(0.20)
             try:
-                retried = await asyncio.wait_for(self.ax_query(), timeout=0.6)
+                async with asyncio.timeout(0.6):
+                    retried = await self.ax_query()
                 if retried:
                     cands = retried
             except Exception:
@@ -1917,13 +1919,14 @@ class Session:
         try:
             await agent.close()
         finally:
-            log(f"live_state connected=False mode={self.mode} live_provider={agent.backend.name} disconnected={disconnected}")
+            provider_name = getattr(getattr(agent, "backend", None), "name", "unknown")
+            log(f"live_state connected=False mode={self.mode} live_provider={provider_name} disconnected={disconnected}")
             # A replacement may have started while the old backend was closing,
             # and may even have stopped or been refused already (public #1374):
             # then `self.live` is None again, but this old end is not news.
             if notify and self.live is None and self.live_starts == starts:
                 detail = {"error": "live session closed"} if disconnected else {}
-                await self.emit("live.state", on=False, provider=agent.backend.name, **detail)
+                await self.emit("live.state", on=False, provider=provider_name, **detail)
 
     async def ax_query(self):
         """Actionable elements of the session's target app (only that app when

@@ -87,7 +87,7 @@ async def run(mode, observed, monkeypatch):
             await frame(ws, "white")
             s = next(iter(hub.sessions))
             await s.ring.wait_first()
-            await send(ws, "input.text.append", text="switch to safari")
+            await send(ws, "input.text.append", text="switch to safari and wait")
             async with asyncio.timeout(10):
                 while s.job is None:
                     await asyncio.sleep(0.01)

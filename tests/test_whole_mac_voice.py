@@ -4,7 +4,6 @@ unbuffered redacted Live agent logging. Zero real apps, audio, or network."""
 
 import asyncio
 from contextlib import contextmanager
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -24,7 +23,7 @@ from freefall.mac_control import (
     run_system_control,
     select_unique_ax,
 )
-from freefall.server.dispatch import WireSink, macos_open_url_in_browser
+from freefall.server.dispatch import macos_open_url_in_browser
 
 
 # ------------------------------------------------ 1. Dynamic app discovery
@@ -314,7 +313,7 @@ def test_voice_confirm_and_live_agent_stderr_redaction(capsys):
     assert "my-secret-dictation" not in captured.out
 
 
-def test_step3_live_turn_finalization_denial_latch_syntax_and_log_masking(capsys):
+def test_step3_live_turn_finalization_denial_latch_syntax_and_log_masking(capsys, monkeypatch):
     from freefall.live.agent import FOCUS_UNKNOWN_HINT, LIVE_PROMPT, _sanitize_error
     from freefall.open_links import KNOWN_SITES
 
@@ -396,7 +395,9 @@ def test_step3_live_turn_finalization_denial_latch_syntax_and_log_masking(capsys
         assert instant.match("open Notes, copy the text in Antigravity, and open Claude AI", platform="macos") is None
         claude_intent = instant.match("open Claude AI", platform="macos")
         assert claude_intent is not None and claude_intent.kind == "open"
-        # Pure open chain stays intact and never truncates.
+        # Pure open chain stays intact and never truncates (deterministic across OSes).
+        fake_installed = {"notes": "Notes", "chrome": "Google Chrome", "google chrome": "Google Chrome"}
+        monkeypatch.setattr(instant, "resolve_installed_app", lambda n, a=None: fake_installed.get(n.lower()))
         chain = instant.match("open Notes and open Chrome", platform="macos")
         assert chain is not None and chain.targets == ("Notes", "Google Chrome")
 

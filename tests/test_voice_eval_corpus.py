@@ -18,7 +18,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-import pytest
 from PIL import Image, ImageDraw
 
 from freefall import app_index, diag, instant, mac_general, ocr_ground, ui_aliases

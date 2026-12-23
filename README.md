@@ -73,7 +73,7 @@ Honest split between **measured unit/synthetic/control-socket results** and **li
 | Visual click *(multi-turn vision fallback)* | `planner` | `12,061 ms` | `11,923 ms` | Control socket (verified, cloud Gemini) |
 | Live mic `transcript_in` → `turn_trace` → speech | `live_tx_in` | *Pending* | *Pending* | **Live-microphone re-test pending** (`"Open anti-gravity"` & `"Open the anti-gravity student plan chat"`) |
 
-See [BENCHMARKS.md](BENCHMARKS.md) for raw upstream baselines and the 2026-12-22 synthetic/eval suite block, and [CHANGELOG.md](CHANGELOG.md) for release notes.
+See [CREWDIVE_BENCHMARKS.md](CREWDIVE_BENCHMARKS.md) for CrewDive's 2026-12-22 synthetic/eval suite results, [BENCHMARKS.md](BENCHMARKS.md) for upstream rendered baselines, and [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 ## Supported Capabilities
 

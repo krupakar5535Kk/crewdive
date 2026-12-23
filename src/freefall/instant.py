@@ -623,7 +623,8 @@ def match(
             if exact_app := resolve_installed_app(name):
                 return Intent("open", text=exact_app)
         # Explicit UI qualifiers ("open the anti-gravity student plan chat") stay on UI path.
-        if re.search(
+        # Keep bare macOS "open System Settings" / "open Settings" working cross-platform.
+        if name.lower() not in {"settings", "system settings"} and re.search(
             r"\b(?:chat|link|tab|item|message|conversation|sidebar|menu|file|folder|button|page|settings?|plan|details|result|video|email|doc|document)\b",
             name,
             re.I,

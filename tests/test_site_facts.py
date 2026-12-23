@@ -7,12 +7,18 @@ release as the newest gets repeated as fact.
 import re
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 # The site source; the public repo has no scripts/, it serves the same pages from docs/
 # with {{REPO_URL}} filled in.
 SITE = ROOT / "scripts" / "public" / "site"
 if not SITE.is_dir():
     SITE = ROOT / "docs"
+pytestmark = pytest.mark.skipif(
+    not (SITE / "index.html").is_file(),
+    reason="upstream marketing site docs/ is not shipped in standalone CrewDive",
+)
 REPO_URL = r"(?:\{\{REPO_URL\}\}|https://github\.com/[\w.-]+/[\w.-]+)"
 
 # The vendor app's name in page paths, split so the public export's renames leave it as is.

@@ -26,8 +26,6 @@ Only planners passing every safety check qualify. Overall ranks by success, then
 
 ## Offline speed tests
 
-> **Upstream note:** The baseline tables below come from upstream `walidboulanouar/freefall` (MIT). See `README.md` for CrewDive's measured Intel Mac (`x86_64`) fast-path timings.
-
 How long Freefall takes from the moment you stop talking to what you see: feedback, the first action and the first written answer. Each speed test runs offline with no model, no network and no real input, so anyone can rerun it.
 
 ```sh
@@ -299,33 +297,3 @@ A steady sound well below the speech, held for a while, now ends the request.
 - `scroll+fan` endpoint p50: none before, 820 ms now.
 - `scroll+fan` no end: 30/30 before, 0/30 now.
 - `trailing` cut off early: 0/30 before, 0/30 now.
-
-## Synthetic & Eval Suite Results (2026-12-22)
-
-Measured offline on a 2019 Intel MacBook Pro (`x86_64`, `i7-9750H`, 16 GB RAM, `macOS 26.6.2`, Python `3.12.16`) with zero network calls, zero GPU, and zero live mouse/keyboard input.
-
-### Golden Voice Routing Eval Corpus (`tests/test_voice_eval_corpus.py`)
-
-Covers installed-app-vs-sidebar precedence (`"open anti-gravity"` vs `"open the anti-gravity student plan chat"`), sibling traps, STT quirks, browser chains, multi-step non-truncation, safety refusals, precision guards, and 7 hardening tests.
-
-| total | passed | failed | tier1_accuracy | sidebar_traps_avoided | avg_t1_ms |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 44 | 44 | 0 | 100.0% | 23/23 | 0.45 |
-
-### On-Device macOS Vision OCR (`ocr_ground.py` / `python -m freefall.diag`)
-
-| Check | Resolution / Input | Mode | Warm Latency | Notes |
-| --- | --- | --- | ---: | --- |
-| `python -m freefall.diag` | `256×64` synthetic JPEG | `fast` | `15.6 ms` | Metadata-only warm pass (`vision_ocr available=True`) |
-| `tests/test_ocr_ground.py` | `1280×800` synthetic login button | `fast` | `52.3 ms` | In-memory `CGImageSourceCreateWithData` |
-| `tests/test_ocr_ground.py` | `2048×1280` synthetic login button | `fast` | `69.5 ms` | In-memory `CGImageSourceCreateWithData` |
-
-### Regression Suite Totals
-
-| Suite | Result | Duration | Notes |
-| --- | --- | ---: | --- |
-| Python 21-file regression suite (`crewdive`) | `820 passed, 0 failed` | `35.42 s` | `test_voice_eval_corpus.py`, `test_ocr_ground.py`, `test_fuzzy_resolve_and_aliases.py`, `test_mac_general_control.py`, `test_user_shortcuts.py`, `test_whole_mac_voice.py`, `test_instant*.py`, `test_live*.py`, `test_stream_repeats.py`, `test_protocol_spec.py`, `test_open_links.py`, `test_gate_fast_path.py`, `test_gate_focus_holds.py`, `test_sources_compile.py` |
-| Python `test_background_open_note.py` *(pre-existing)* | `1 failed, 4 passed` | `1.30 s` | `"switch to safari"` executes via Tier-1 fast path in `4 ms` instead of invoking the planner (unchanged from `e465560`) |
-| Swift client tests (incl. `VoicePlayerRingTests`) | `15/15 passed` | — | Verified during `cd4cec9` rebuild (`app/scripts/test.sh`); no Swift changes since |
-
-> **Verification status:** Real-microphone end-to-end `live_tx_in` / `turn_trace` verification (e.g., speaking `"Open anti-gravity"` and `"Open the anti-gravity student plan chat"` with Gemini active) is still pending confirmation in `~/Library/Logs/Freefall/brain.log`.

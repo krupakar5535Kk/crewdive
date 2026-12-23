@@ -2,11 +2,9 @@
 optional Vision OCR scaling/stub, NSScreen.visibleFrame snapping, and VAD toggle."""
 
 import asyncio
-import os
-import struct
+import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 from freefall import mac_general as mg, ocr_ground, ui_aliases
 from freefall.live.agent import LiveAgent
@@ -53,7 +51,8 @@ def test_ui_aliases_atomic_lru_sensitive_skip_and_recall(tmp_path: Path):
 
     # Record a safe alias -> file mode 0600, instant recall on repeat.
     assert ui_aliases.record_alias("Google Chrome", "open auth", "Sign in", path=alias_file, now=10.0) is True
-    assert (alias_file.stat().st_mode & 0o777) == 0o600
+    if sys.platform != "win32":
+        assert (alias_file.stat().st_mode & 0o777) == 0o600
     assert ui_aliases.lookup_alias("Google Chrome", "open auth", path=alias_file) == "Sign in"
 
     # Tier-2 alias boost picks learned label cleanly.
