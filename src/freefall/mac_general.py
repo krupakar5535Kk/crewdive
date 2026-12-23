@@ -24,7 +24,9 @@ _SE_COOLDOWN_S = 60.0
 _se_fail_count = 0
 _se_open_until = 0.0
 SYSTEM_EVENTS_GRANT_MSG = "Grant System Events under Privacy & Security → Automation for Freefall."
-_SE_AUTH_ERR_RX = re.compile(r"-1743|not\s+authoriz|not\s+allowed\s+to\s+send\s+apple\s+events|assistive\s+access", re.I)
+_SE_AUTH_ERR_RX = re.compile(
+    r"-1743|not\s+authoriz|not\s+allowed\s+to\s+send\s+apple\s+events|assistive\s+access", re.I
+)
 
 
 def system_events_breaker_state(*, now: float | None = None) -> dict[str, Any]:
@@ -60,6 +62,7 @@ def _record_se_failure(stderr_text: str = "", *, timed_out: bool = False) -> str
         _se_open_until = time.monotonic() + _SE_COOLDOWN_S
         return SYSTEM_EVENTS_GRANT_MSG
     return None
+
 
 _BAD_SHELL_CHARS = re.compile(r"[`$;|<>\\]|\$\(|&&")
 _FILLER_PREFIX = re.compile(
@@ -228,10 +231,28 @@ class WindowAction:
 
 
 _WIN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("maximize", re.compile(r"^(?:maximize(?:\s+(?:the\s+|this\s+)?window)?|fill(?:\s+the)?\s+screen|full\s+width)$", re.I)),
-    ("snap_left", re.compile(r"^(?:(?:snap|move|put)\s+(?:the\s+|this\s+)?(?:window\s+)?(?:to\s+)?(?:the\s+)?left(?:\s+half)?|left\s+half)$", re.I)),
-    ("snap_right", re.compile(r"^(?:(?:snap|move|put)\s+(?:the\s+|this\s+)?(?:window\s+)?(?:to\s+)?(?:the\s+)?right(?:\s+half)?|right\s+half)$", re.I)),
-    ("center", re.compile(r"^(?:center(?:\s+(?:the\s+|this\s+)?window)?|centre(?:\s+(?:the\s+|this\s+)?window)?)$", re.I)),
+    (
+        "maximize",
+        re.compile(r"^(?:maximize(?:\s+(?:the\s+|this\s+)?window)?|fill(?:\s+the)?\s+screen|full\s+width)$", re.I),
+    ),
+    (
+        "snap_left",
+        re.compile(
+            r"^(?:(?:snap|move|put)\s+(?:the\s+|this\s+)?(?:window\s+)?(?:to\s+)?(?:the\s+)?left(?:\s+half)?|left\s+half)$",
+            re.I,
+        ),
+    ),
+    (
+        "snap_right",
+        re.compile(
+            r"^(?:(?:snap|move|put)\s+(?:the\s+|this\s+)?(?:window\s+)?(?:to\s+)?(?:the\s+)?right(?:\s+half)?|right\s+half)$",
+            re.I,
+        ),
+    ),
+    (
+        "center",
+        re.compile(r"^(?:center(?:\s+(?:the\s+|this\s+)?window)?|centre(?:\s+(?:the\s+|this\s+)?window)?)$", re.I),
+    ),
     ("minimize", re.compile(r"^(?:minimize|minimise)(?:\s+(?:the\s+|this\s+)?window)?$", re.I)),
     ("close_window", re.compile(r"^close\s+(?:the\s+|this\s+)?window$", re.I)),
     ("next_window", re.compile(r"^(?:next|switch)\s+window$", re.I)),
@@ -269,7 +290,12 @@ def parse_window_command(text: str, *, apps: dict[str, str] | None = None) -> Wi
 
 def compute_window_frame(action: str, visible_bounds: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
     """Compute clamped `(x, y, w, h)` within `visible_bounds = (vx, vy, vw, vh)`."""
-    vx, vy, vw, vh = (int(visible_bounds[0]), int(visible_bounds[1]), max(1, int(visible_bounds[2])), max(1, int(visible_bounds[3])))
+    vx, vy, vw, vh = (
+        int(visible_bounds[0]),
+        int(visible_bounds[1]),
+        max(1, int(visible_bounds[2])),
+        max(1, int(visible_bounds[3])),
+    )
     if action == "maximize":
         x, y, w, h = vx, vy, vw, vh
     elif action == "snap_left":
@@ -357,6 +383,7 @@ def _read_visible_bounds() -> tuple[int, int, int, int]:
 
         lib = ctypes.util.find_library("CoreGraphics")
         if lib:
+
             class _CGPoint(ctypes.Structure):
                 _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
 
@@ -741,8 +768,7 @@ def pick_unique_editable_input(
         return "ambiguous", None, FOCUS_AMBIGUOUS_PROMPT
     el = editable_safe[0]
     blob = " ".join(
-        str(x or "")
-        for x in (frontmost_app, el.get("label"), el.get("title"), el.get("placeholder"), el.get("id"))
+        str(x or "") for x in (frontmost_app, el.get("label"), el.get("title"), el.get("placeholder"), el.get("id"))
     )
     if _SENSITIVE_FOCUS_RX.search(blob):
         return "confirm", el, FOCUS_SENSITIVE_PROMPT

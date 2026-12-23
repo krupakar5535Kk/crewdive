@@ -205,7 +205,18 @@ UI_SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
 )
 _CLICKABLE_ROLES = BUTTON_ROLES | {"AXButton", "AXLink", "AXMenuItem", "AXTab"}
 _UI_FILLER_WORDS = frozenset({"click", "tap", "press", "focus", "the", "a", "an", "on", "button", "link", "please"})
-_CHROMIUM_APP_HINTS = ("chrome", "chromium", "edge", "brave", "arc", "chatgpt", "claude", "antigravity", "code", "electron")
+_CHROMIUM_APP_HINTS = (
+    "chrome",
+    "chromium",
+    "edge",
+    "brave",
+    "arc",
+    "chatgpt",
+    "claude",
+    "antigravity",
+    "code",
+    "electron",
+)
 
 
 def normalize_ui_text(text: str | None) -> str:
@@ -336,7 +347,9 @@ def resolve_ax_candidates(
             scored.append((sc, c, _candidate_label(c)))
     if not scored:
         return {"status": "miss"}
-    scored.sort(key=lambda item: (item[0], bool(item[1].get("layer")), item[1].get("role") in _CLICKABLE_ROLES), reverse=True)
+    scored.sort(
+        key=lambda item: (item[0], bool(item[1].get("layer")), item[1].get("role") in _CLICKABLE_ROLES), reverse=True
+    )
     top_score, top_c, top_lbl = scored[0]
     if top_score >= 0.94 and (len(scored) == 1 or top_score - scored[1][0] >= 0.05):
         via = "alias" if (alias_label and normalize_ui_text(alias_label) == normalize_ui_text(top_lbl)) else "ax"

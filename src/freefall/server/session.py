@@ -1194,7 +1194,9 @@ class Session:
                         err = str(s_err or "system_failed")
                         break
             ms = round((time.monotonic() - t0) * 1000)
-            log(f"route=shortcut kind={sc.name.lower().replace(' ', '_')} ok={err is None} elapsed_ms={ms} err={err or 'none'}")
+            log(
+                f"route=shortcut kind={sc.name.lower().replace(' ', '_')} ok={err is None} elapsed_ms={ms} err={err or 'none'}"
+            )
             if err is None:
                 self.tasks.note(f"shortcut: {sc.name} (ok)", t.id)
             else:
@@ -1253,7 +1255,11 @@ class Session:
                         b = self.brain(decider=decider, model=NoModel())
                         await b.raw([press_line], stop_on_error=True)
                         failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
-                        err = str(failed[0].extra.get("error") or failed[0].extra.get("verdict") or "denied")[:120] if failed else None
+                        err = (
+                            str(failed[0].extra.get("error") or failed[0].extra.get("verdict") or "denied")[:120]
+                            if failed
+                            else None
+                        )
                     elif not ok:
                         err = w_err or "window_failed"
                     note = f"window {payload.action} (ok)"
@@ -1353,7 +1359,9 @@ class Session:
             return False, None, ms_lookup
         if res.get("status") == "ambiguous":
             prompt = str(res.get("prompt") or "I found multiple matching options — which one?")
-            log(f"route=ax_click kind=disambiguate ok=False elapsed_ms={ms_lookup} via={via} choices={len(res.get('choices') or ())}")
+            log(
+                f"route=ax_click kind=disambiguate ok=False elapsed_ms={ms_lookup} via={via} choices={len(res.get('choices') or ())}"
+            )
             return True, f"ambiguous:{prompt}", ms_lookup
         if res.get("status") != "match":
             return False, None, ms_lookup
@@ -1368,11 +1376,7 @@ class Session:
         await b.raw([line], stop_on_error=True)
         ms = round((time.monotonic() - t0) * 1000)
         failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
-        err = (
-            str(failed[0].extra.get("error") or failed[0].extra.get("verdict") or "denied")[:120]
-            if failed
-            else None
-        )
+        err = str(failed[0].extra.get("error") or failed[0].extra.get("verdict") or "denied")[:120] if failed else None
         ok = not failed and len(b.timings) >= 1
         if ok and resolved_label:
             record_alias(
@@ -1713,7 +1717,9 @@ class Session:
                 if self.mode == "dry-run":
                     self.tasks.note(f"dry-run: system {action}", t.id)
                     status = "done"
-                    log(f"route=system kind={action} ok=True elapsed_ms={round((time.monotonic() - t0) * 1000)} err=none")
+                    log(
+                        f"route=system kind={action} ok=True elapsed_ms={round((time.monotonic() - t0) * 1000)} err=none"
+                    )
                 elif self.system_runner is None:
                     raise instant.InstantError("system controls are not available in this session")
                 else:
@@ -1800,7 +1806,9 @@ class Session:
         finally:
             if self.telemetry:
                 self._log_instant(intent.kind, status, b.timings if b else ())
-        log(f"route=instant task={t.id} kind={intent.kind} status={status} cmds={len(lines)} ms={round((time.monotonic() - t0) * 1000)}")
+        log(
+            f"route=instant task={t.id} kind={intent.kind} status={status} cmds={len(lines)} ms={round((time.monotonic() - t0) * 1000)}"
+        )
         self.tasks.done(t.id)
         self.current = None
         await self.publish_tasks()
@@ -1920,7 +1928,9 @@ class Session:
             await agent.close()
         finally:
             provider_name = getattr(getattr(agent, "backend", None), "name", "unknown")
-            log(f"live_state connected=False mode={self.mode} live_provider={provider_name} disconnected={disconnected}")
+            log(
+                f"live_state connected=False mode={self.mode} live_provider={provider_name} disconnected={disconnected}"
+            )
             # A replacement may have started while the old backend was closing,
             # and may even have stopped or been refused already (public #1374):
             # then `self.live` is None again, but this old end is not news.

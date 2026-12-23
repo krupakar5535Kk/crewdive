@@ -103,9 +103,27 @@ def test_golden_voice_eval_corpus_scorecard(tmp_path: Path, monkeypatch):
         ("open notes now", "Chrome", "open", "Notes", True),
         ("please open chrome", "Notes", "open", "Google Chrome", True),
         # Browser & site chains
-        ("open chrome and search youtube and open it", "Notes", "open_targets", ("Google Chrome", "https://www.youtube.com"), False),
-        ("in chrome open youtube and search best music", "Notes", "open_targets", ("Google Chrome", "https://www.youtube.com/results?search_query=best+music"), False),
-        ("open chatgpt and search top five laptops", "Notes", "open_targets", ("https://chatgpt.com/?q=top+five+laptops",), False),
+        (
+            "open chrome and search youtube and open it",
+            "Notes",
+            "open_targets",
+            ("Google Chrome", "https://www.youtube.com"),
+            False,
+        ),
+        (
+            "in chrome open youtube and search best music",
+            "Notes",
+            "open_targets",
+            ("Google Chrome", "https://www.youtube.com/results?search_query=best+music"),
+            False,
+        ),
+        (
+            "open chatgpt and search top five laptops",
+            "Notes",
+            "open_targets",
+            ("https://chatgpt.com/?q=top+five+laptops",),
+            False,
+        ),
         ("go to example.com", "Notes", "open", "https://example.com", False),
         # System / shortcuts / dictation
         ("set volume to 40", "Notes", "system", "volume_set", False),
@@ -182,7 +200,9 @@ def test_golden_voice_eval_corpus_scorecard(tmp_path: Path, monkeypatch):
 
     # Sensitive elements stay gated.
     assert is_sensitive_ax(_ax("Delete account", role="AXButton")) is True
-    assert is_sensitive_ax({"role": "AXSecureTextField", "label": "Password", "x": 1, "y": 1, "w": 100, "h": 24}) is True
+    assert (
+        is_sensitive_ax({"role": "AXSecureTextField", "label": "Password", "x": 1, "y": 1, "w": 100, "h": 24}) is True
+    )
 
     avg_t1_ms = sum(t1_times_ms) / max(1, len(t1_times_ms))
     t1_acc = (t1_hits / max(1, t1_expected)) * 100.0
@@ -272,7 +292,9 @@ def test_addendum_1_tier1_claim_lock_drops_duplicate_and_allows_next_turn(tmp_pa
         await agent._on_event(LiveEvent("transcript_in", text="open anti-gravity", final=True))
         # Lagging duplicate cloud toolCall for same turn must be dropped immediately.
         await agent._on_event(
-            LiveEvent("tool_call", call_id="dup1", name="act", args={"lines": ['open "Antigravity Student Plan Details"']})
+            LiveEvent(
+                "tool_call", call_id="dup1", name="act", args={"lines": ['open "Antigravity Student Plan Details"']}
+            )
         )
         await agent._on_event(
             LiveEvent("tool_call", call_id="dup2", name="find", args={"target": "Antigravity Student Plan Details"})
@@ -287,7 +309,9 @@ def test_addendum_1_tier1_claim_lock_drops_duplicate_and_allows_next_turn(tmp_pa
         await agent._on_event(LiveEvent("activity", active=True))
         await agent._on_event(LiveEvent("tool_call", call_id="t2", name="act", args={"lines": ['open "Notes"']}))
         await asyncio.gather(*list(agent.tasks), return_exceptions=True)
-        assert any(cid == "t2" and res.get("ok") is True and not res.get("already_handled_by_tier1") for cid, _, res in replies)
+        assert any(
+            cid == "t2" and res.get("ok") is True and not res.get("already_handled_by_tier1") for cid, _, res in replies
+        )
 
     asyncio.run(run())
     err_log = capsys.readouterr().err
@@ -456,7 +480,9 @@ def test_addendum_6_negative_correction_evicts_alias_and_opens_app(tmp_path: Pat
     )
 
     # Valid alias recorded -> negative correction "no, open the app" evicts it and launches Antigravity.
-    assert ui_aliases.record_alias("Gemini", "anti-gravity", "Antigravity", path=alias_file, precision_ratio=1.0) is True
+    assert (
+        ui_aliases.record_alias("Gemini", "anti-gravity", "Antigravity", path=alias_file, precision_ratio=1.0) is True
+    )
     assert ui_aliases.lookup_alias("Gemini", "anti-gravity", path=alias_file) == "Antigravity"
 
     agent, session, _ = _fake_agent(tmp_path, monkeypatch)

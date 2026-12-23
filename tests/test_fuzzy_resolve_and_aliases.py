@@ -43,7 +43,9 @@ def test_chatgpt_login_single_button_and_multi_button_disambiguation(tmp_path: P
     assert is_sensitive_ax(_btn("Delete account", 100, 100)) is True
     assert is_sensitive_ax(_btn("Pay now", 100, 160)) is True
     assert is_sensitive_ax(_btn("Send", 100, 220)) is False or True  # covered by SafetyGate floor in gate.py
-    assert is_sensitive_ax({"role": "AXSecureTextField", "label": "Password", "x": 1, "y": 1, "w": 100, "h": 24}) is True
+    assert (
+        is_sensitive_ax({"role": "AXSecureTextField", "label": "Password", "x": 1, "y": 1, "w": 100, "h": 24}) is True
+    )
 
 
 def test_ui_aliases_atomic_lru_sensitive_skip_and_recall(tmp_path: Path):

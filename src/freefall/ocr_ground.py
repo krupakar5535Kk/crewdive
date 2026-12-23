@@ -214,9 +214,7 @@ def find_text_via_ocr(
     if not VISION_AVAILABLE or not target or not frame_jpeg or width <= 0 or height <= 0:
         return None
     t0 = time.monotonic()
-    img_bytes, ox, oy, cw, ch, cropped = crop_frame_to_window(
-        frame_jpeg, width, height, window_rect, scale=scale
-    )
+    img_bytes, ox, oy, cw, ch, cropped = crop_frame_to_window(frame_jpeg, width, height, window_rect, scale=scale)
 
     def _run_pass(pass_level: str, budget: float) -> dict[str, Any]:
         try:
@@ -235,12 +233,7 @@ def find_text_via_ocr(
     mode_used = f"crop+{level}" if cropped else level
     res = _run_pass(level, timeout_s)
     elapsed = time.monotonic() - t0
-    if (
-        res.get("status") == "miss"
-        and allow_accurate_retry
-        and level == "fast"
-        and (timeout_s - elapsed) >= 0.15
-    ):
+    if res.get("status") == "miss" and allow_accurate_retry and level == "fast" and (timeout_s - elapsed) >= 0.15:
         mode_used = "crop+accurate" if cropped else "accurate"
         res = _run_pass("accurate", max(0.35, timeout_s - elapsed))
 

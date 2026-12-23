@@ -932,11 +932,11 @@ def test_v030_wiresink_routes_urls_to_last_opened_browser(monkeypatch):
 
             # Next HTTPS URL routes to Google Chrome directly via browser_opener.
             s.cmd_id = "c_2"
-            res2 = await sink.execute(parse_line('open "https://www.youtube.com/results?search_query=best+music"'), frame)
+            res2 = await sink.execute(
+                parse_line('open "https://www.youtube.com/results?search_query=best+music"'), frame
+            )
             assert res2.error is None
-            assert opened == [
-                ("Google Chrome", "https://www.youtube.com/results?search_query=best+music", False)
-            ]
+            assert opened == [("Google Chrome", "https://www.youtube.com/results?search_query=best+music", False)]
 
             # Background mode passes background=True.
             s.mode = "background"

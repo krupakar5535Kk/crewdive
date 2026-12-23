@@ -424,7 +424,9 @@ def _match_browser_or_site_open(s: str, platform: str | None) -> Intent | None:
                 if not pm:
                     targets = []
                     break
-                item = re.sub(r"\s+(?:app|application|once|for me|right now|quickly|bro)$", "", pm.group(1).strip(), flags=re.I).strip()
+                item = re.sub(
+                    r"\s+(?:app|application|once|for me|right now|quickly|bro)$", "", pm.group(1).strip(), flags=re.I
+                ).strip()
                 if not item or _SHELL_BAD.search(item):
                     targets = []
                     break

@@ -113,6 +113,8 @@ def _is_multi_step_claim_bypass(ev: LiveEvent) -> bool:
     if isinstance(lines, (list, tuple)):
         return len([l for l in lines if isinstance(l, str) and l.strip()]) >= 3
     return False
+
+
 FOCUS_UNKNOWN_HINT = (
     "STOP retrying type/press enter in a loop. Click the visible input box once "
     '(using click @"field" or a find ref) or ask the user once to focus it or say yes to continue.'
@@ -151,6 +153,7 @@ def _safe_log_args(args: dict[str, Any]) -> str:
 def _is_open_only(lines: tuple[str, ...]) -> bool:
     return bool(lines) and all(line.strip().lower().startswith("open ") for line in lines)
 
+
 ACT_LINE_LIMIT = 12
 OUT_RATE = 24_000  # the agent's voice, PCM16 mono, to the client
 # Agent voice counts as still playing this long after its estimated end:
@@ -166,7 +169,7 @@ TOOLS = [
         (
             'Run Freefall command lines in order: open "Notes", open "https://...", click @"target", '
             'double @"target", type "hello", press return, press cmd+c, press cmd+v, scroll @"target" 0 5, wait 300. '
-            'NEVER use `click @400,200` / `@x,y`, shell commands, or invented verbs.'
+            "NEVER use `click @400,200` / `@x,y`, shell commands, or invented verbs."
         ),
         {
             "type": "object",
@@ -989,9 +992,7 @@ class LiveAgent:
             installed = resolve_app(prev_phrase)
             if installed:
                 self._claim_turn(epoch, "tier1_app")
-                task = asyncio.create_task(
-                    self._run_correction_open(installed, epoch=epoch, t1_ms=t1_ms)
-                )
+                task = asyncio.create_task(self._run_correction_open(installed, epoch=epoch, t1_ms=t1_ms))
                 self.tasks.add(task)
                 task.add_done_callback(self.tasks.discard)
                 return True
@@ -1394,13 +1395,24 @@ class LiveAgent:
         route = (
             "dedup"
             if result.get("dedup")
-            else ("planner" if ev.name == "task" and ev.args.get("op") == "delegate" else "live_act" if ev.name == "act" else f"live_{ev.name}")
+            else (
+                "planner"
+                if ev.name == "task" and ev.args.get("op") == "delegate"
+                else "live_act"
+                if ev.name == "act"
+                else f"live_{ev.name}"
+            )
         )
-        self.metrics.tool_calls.append(
-            {"t": t0, "done_t": done, "name": ev.name, "args": ev.args, "ok": ok}
-        )
+        self.metrics.tool_calls.append({"t": t0, "done_t": done, "name": ev.name, "args": ev.args, "ok": ok})
         self.trace.append(
-            {"t": round(t0, 3), "ms": round((done - t0) * 1000), "route": route, "tool": ev.name, "args": ev.args, "result": result}
+            {
+                "t": round(t0, 3),
+                "ms": round((done - t0) * 1000),
+                "route": route,
+                "tool": ev.name,
+                "args": ev.args,
+                "result": result,
+            }
         )
         err = _sanitize_error(str(result.get("error", ""))) if not ok else "none"
         elapsed_ms = round((done - t0) * 1000)
@@ -1446,7 +1458,7 @@ class LiveAgent:
         """Replace @"target" / @tN with coordinates. Returns (line, error)."""
         if m_bad := _BAD_AT_COORD_RX.match(line):
             x, y = m_bad.group(1), m_bad.group(2)
-            return None, f"Invalid format {line!r}. Use: click {x} {y} or click @\"element label\""
+            return None, f'Invalid format {line!r}. Use: click {x} {y} or click @"element label"'
         if _OPEN_FLAG_A_RX.match(line):
             return None, 'Do not pass shell flag -a to open. Write: open "App Name"'
         m_verb = _VERB.match(line)
@@ -1508,9 +1520,7 @@ class LiveAgent:
                 cands = await ax_fn()
         except Exception:
             return False, None, FOCUS_UNKNOWN_HINT
-        status_f, el, prompt = await _to_thread(
-            pick_unique_editable_input, cands, frontmost_app=self._frontmost_app()
-        )
+        status_f, el, prompt = await _to_thread(pick_unique_editable_input, cands, frontmost_app=self._frontmost_app())
         if status_f != "ok" or el is None:
             return False, None, prompt or FOCUS_AMBIGUOUS_PROMPT
         cx = int(el["x"] + el["w"] / 2)

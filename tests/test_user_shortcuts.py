@@ -17,7 +17,7 @@ FAKE_APPS = {
 def test_load_reload_and_exact_phrase_matching(tmp_path: Path):
     cfg = tmp_path / "shortcuts.toml"
     cfg.write_text(
-        '''
+        """
 [[shortcut]]
 name = "Study"
 phrases = ["study mode"]
@@ -31,7 +31,7 @@ name = "Quiet"
 phrases = ["quiet mode"]
 type = "volume"
 value = 25
-''',
+""",
         encoding="utf-8",
     )
     sc = us.match_shortcut("Hey CrewDive, please study mode.", path=cfg, apps=FAKE_APPS)
@@ -51,13 +51,13 @@ value = 25
 
     # Live reload when (mtime_ns, size) changes.
     cfg.write_text(
-        '''
+        """
 [[shortcut]]
 name = "Mute"
 phrases = ["mute mac"]
 type = "mute"
 value = true
-''',
+""",
         encoding="utf-8",
     )
     st = cfg.stat()
@@ -82,7 +82,7 @@ def test_validation_rejects_bad_entries_and_malformed_toml(tmp_path: Path, capsy
     # Unsafe / invalid entries are skipped individually while good ones load.
     mixed = tmp_path / "mixed.toml"
     mixed.write_text(
-        '''
+        """
 [[shortcut]]
 name = "JSBad"
 phrases = ["js bad"]
@@ -136,7 +136,7 @@ name = "GoodTab"
 phrases = ["fresh tab"]
 type = "macro"
 target = "new_tab"
-''',
+""",
         encoding="utf-8",
     )
     table = us.load_shortcuts(mixed, apps=FAKE_APPS)
