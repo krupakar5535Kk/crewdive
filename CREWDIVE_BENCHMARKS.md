@@ -18,6 +18,14 @@ Covers installed-app-vs-sidebar precedence (`"open anti-gravity"` vs `"open the 
 | `tests/test_ocr_ground.py` | `1280×800` synthetic login button | `fast` | `52.3 ms` | In-memory `CGImageSourceCreateWithData` |
 | `tests/test_ocr_ground.py` | `2048×1280` synthetic login button | `fast` | `69.5 ms` | In-memory `CGImageSourceCreateWithData` |
 
+## Typing Engine & Click Consistency Eval Corpus (`tests/test_typing_and_click_eval.py`, 2026-12-23)
+
+Deterministic CPU-only, cross-OS suite covering parsing, 3-state focus classification, auth/payment URL gating, clipboard save/restore, Unicode/emoji/multiline strategy selection, `1x`/`2x`/crop coordinate parity, post-type retry, post-click OCR escalation, and rapid back-to-back command safety.
+
+| total | passed | failed | total_ms |
+| ---: | ---: | ---: | ---: |
+| 34 | 34 | 0 | 38.78 |
+
 ## Regression Suite Totals
 
 | Suite | Result | Duration | Notes |

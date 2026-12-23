@@ -29,7 +29,7 @@ from PIL import Image, ImageChops
 from .. import draw, instant
 from ..app_index import resolve_app
 from ..audio.utterance import is_stop
-from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
+from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line, quote
 from ..decide.base import Question
 from ..mac_control import parse_ax_click, parse_voice_confirm
 from ..mac_general import (
@@ -40,7 +40,6 @@ from ..mac_general import (
     parse_file_command,
     parse_menu_command,
     parse_window_command,
-    pick_unique_editable_input,
     run_file_action,
     run_menu_action,
     run_window_action,
@@ -48,6 +47,19 @@ from ..mac_general import (
 from ..ocr_ground import warmup_ocr_async
 from ..redact import redact
 from ..types import Frame, ToolSpec
+from ..typing_engine import (
+    CONFIRMED_EDITABLE,
+    CONFIRMED_SECURE,
+    MacPasteboard,
+    TypingIntent,
+    UNVERIFIED_WEB_OR_UNKNOWN,
+    alternate_strategy,
+    choose_strategy,
+    classify_focus,
+    parse_typing_command,
+    verify_type_landed,
+    write_ax_value_focused,
+)
 from ..ui_aliases import clear_turn_blocklist, evict_last_alias, parse_negative_correction
 from ..user_shortcuts import UserShortcut, match_shortcut, plan_shortcut
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
@@ -103,15 +115,27 @@ _BAD_AT_COORD_RX = re.compile(
 _OPEN_FLAG_A_RX = re.compile(r"^\s*open\s+-a\s+", re.I)
 
 
-def _is_multi_step_claim_bypass(ev: LiveEvent) -> bool:
-    """Allow only >=3-line continuations past a Tier-1 claim lock."""
+def _is_multi_step_claim_bypass(ev: LiveEvent, claimed_winner: str = "") -> bool:
+    """Allow >=3-line continuations and rapid follow-up type/press after an app open."""
     if ev.name != "act":
         return False
-    lines = ev.args.get("lines")
-    if isinstance(lines, str):
-        return len([l for l in lines.splitlines() if l.strip()]) >= 3
-    if isinstance(lines, (list, tuple)):
-        return len([l for l in lines if isinstance(l, str) and l.strip()]) >= 3
+    raw = ev.args.get("lines")
+    if isinstance(raw, str):
+        lines = [l.strip() for l in raw.splitlines() if l.strip()]
+    elif isinstance(raw, (list, tuple)):
+        lines = [l.strip() for l in raw if isinstance(l, str) and l.strip()]
+    else:
+        return False
+    if len(lines) >= 3:
+        return True
+    # Rapid back-to-back flow: "open notes" -> "type hello" -> "press enter"
+    # must never be swallowed by the tier1_app claim lock.
+    if (
+        claimed_winner == "tier1_app"
+        and lines
+        and all(l.lower().startswith(("type ", "press ", "hotkey ")) for l in lines)
+    ):
+        return True
     return False
 
 
@@ -538,6 +562,9 @@ class LiveAgent:
         t3_ms: int = 0,
         total_ms: int | None = None,
         skip: str = "none",
+        type_mode: str = "none",
+        focus_state: str = "none",
+        verified: str = "none",
     ) -> None:
         tid = getattr(self, "_turn_trace_id", 0) + 1
         self._turn_trace_id = tid
@@ -550,7 +577,8 @@ class LiveAgent:
                 total_ms = max(0, int(t1_ms) + int(t2_ms) + int(t3_ms))
         _log(
             f"turn_trace turn={tid} winner={winner} t1_ms={int(t1_ms)} "
-            f"t2_ms={int(t2_ms)} t3_ms={int(t3_ms)} total_ms={int(total_ms)} skip={skip}"
+            f"t2_ms={int(t2_ms)} t3_ms={int(t3_ms)} total_ms={int(total_ms)} "
+            f"skip={skip} type_mode={type_mode} focus_state={focus_state} verified={verified}"
         )
 
     async def start(self) -> None:
@@ -731,13 +759,13 @@ class LiveAgent:
                 return
             claimed_ep = getattr(self, "_claimed_turn_epoch", None)
             cur_ep = getattr(self, "_turn_epoch", 0)
+            winner = getattr(self, "_claimed_winner", "tier1_app") or "tier1_app"
             if (
                 ev.name in ("act", "find")
                 and claimed_ep is not None
                 and claimed_ep == cur_ep
-                and not _is_multi_step_claim_bypass(ev)
+                and not _is_multi_step_claim_bypass(ev, winner)
             ):
-                winner = getattr(self, "_claimed_winner", "tier1_app") or "tier1_app"
                 self.trace.append({"t": round(s.clock.now(), 3), "claimed_by_tier1": ev.name, "winner": winner})
                 self._emit_turn_trace(winner, skip="claimed_by_tier1")
                 await self._reply(ev, {"ok": True, "already_handled_by_tier1": True, "winner": winner})
@@ -940,6 +968,12 @@ class LiveAgent:
             platform=getattr(s, "platform", None),
             app=app,
         )
+        if mode != "guide" and not is_stop(cleaned):
+            t_intent = parse_typing_command(cleaned)
+            if t_intent is not None and (
+                t_intent.click_target is not None or t_intent.press_enter or intent is None or intent.kind == "type"
+            ):
+                return "type_pipeline", t_intent
         if intent is not None:
             return intent.kind, intent
         if parse_ax_click(cleaned):
@@ -1027,6 +1061,7 @@ class LiveAgent:
         # Mark checked unconditionally so subsequent streaming audio_out chunks
         # never re-classify or spam brain.log when match=none.
         self._instant_checked_utterance = True
+        self.denials = 0
         epoch = self._bump_turn_epoch("finalize")
         t1_0 = time.monotonic()
         match_kind, intent = self._match_utterance(cleaned)
@@ -1048,6 +1083,7 @@ class LiveAgent:
         if not cleaned:
             return
         self._instant_checked_utterance = True
+        self.denials = 0
         epoch = self._bump_turn_epoch("finalize")
         t1_0 = time.monotonic()
         match_kind, intent = self._match_utterance(cleaned)
@@ -1104,6 +1140,12 @@ class LiveAgent:
         if isinstance(payload, FileAction):
             self._claim_turn(cur_epoch, "file")
             task = asyncio.create_task(self._run_general_action("file", payload, epoch=cur_epoch, t1_ms=t1_ms))
+            self.tasks.add(task)
+            task.add_done_callback(self.tasks.discard)
+            return
+        if isinstance(payload, TypingIntent):
+            self._claim_turn(cur_epoch, "tier1_type")
+            task = asyncio.create_task(self._run_typing_pipeline(payload, epoch=cur_epoch, t1_ms=t1_ms))
             self.tasks.add(task)
             task.add_done_callback(self.tasks.discard)
             return
@@ -1506,11 +1548,228 @@ class LiveAgent:
                     return None, f'{line!r}: use @"description" or a find ref, not raw coordinates'
         return resolved, None
 
+    async def _run_typing_pipeline(self, t_intent: TypingIntent, *, epoch: int | None = None, t1_ms: int = 0) -> None:
+        """Ordered typing pipeline: click -> focus wait -> 3-state classify -> inject -> verify -> optional Enter."""
+        t0 = self.s.clock.now()
+        if self._is_stale(epoch):
+            self._emit_turn_trace("tier1_type", t1_ms=t1_ms, skip="stale_turn")
+            return
+        state = getattr(self.s, "state", None) if isinstance(getattr(self.s, "state", None), dict) else {}
+        front = self._frontmost_app() or "this app"
+        win_title = state.get("window_title") if isinstance(state.get("window_title"), str) else None
+        url = state.get("url") if isinstance(state.get("url"), str) else None
+
+        # Step 1: Optional target click + focus settle.
+        if t_intent.click_target:
+            try_click = getattr(self.s, "try_ax_click", None)
+            clicked = False
+            if callable(try_click):
+                handled, c_err, _ms = await try_click(f"click {t_intent.click_target}")
+                if self._is_stale(epoch):
+                    self._emit_turn_trace("tier1_type", t1_ms=t1_ms, skip="stale_turn")
+                    return
+                clicked = bool(handled and c_err is None)
+            if not clicked and getattr(self, "resolver", None) is not None:
+                f = await self.resolver.find(t_intent.click_target, wait_s=0.6)
+                if self._is_stale(epoch):
+                    self._emit_turn_trace("tier1_type", t1_ms=t1_ms, skip="stale_turn")
+                    return
+                if f is None:
+                    self._emit_turn_trace("miss", t1_ms=t1_ms, skip="click_target_not_found")
+                    return
+                c_out = await self.s.live_act([f"click {f.x} {f.y}"])
+                if not c_out or act_failed(c_out[-1]):
+                    self._emit_turn_trace("miss", t1_ms=t1_ms, skip="click_failed")
+                    return
+            wait_fn = getattr(self.s, "wait_for_focus_ready", None)
+            if callable(wait_fn):
+                await wait_fn(max_wait_s=0.35)
+            state = getattr(self.s, "state", None) if isinstance(getattr(self.s, "state", None), dict) else state
+
+        # Step 2: 3-state focus classifier with fast safe probe (<= 300 ms).
+        ax_focus = state.get("ax_focus") if isinstance(state.get("ax_focus"), dict) else None
+        cands = None
+        if not isinstance(ax_focus, dict):
+            ax_fn = getattr(self.s, "ax_query", None)
+            if callable(ax_fn):
+                try:
+                    async with asyncio.timeout(0.30):
+                        cands = await ax_fn()
+                except Exception:
+                    cands = None
+        focus_state, reason, probe_el = classify_focus(
+            ax_focus,
+            cands,
+            frontmost_app=front,
+            window_title=win_title,
+            url=url,
+        )
+        if focus_state == CONFIRMED_SECURE:
+            self._emit_turn_trace(
+                "tier1_type", t1_ms=t1_ms, skip="secure_blocked", focus_state=focus_state, verified="no"
+            )
+            if not self.duplex:
+                await self._send_note("[Freefall note] That's a password or protected field — type that yourself.")
+            return
+        if focus_state == UNVERIFIED_WEB_OR_UNKNOWN:
+            if reason == "auth_or_payment":
+                self._emit_turn_trace(
+                    "tier1_type", t1_ms=t1_ms, skip="auth_gated", focus_state=focus_state, verified="no"
+                )
+                if not self.duplex:
+                    await self._send_note(
+                        "[Freefall note] This looks like a login or payment screen — type that yourself."
+                    )
+                return
+            prompt = f"I can't verify the web box — say yes to type in {front}."
+            ask_fn = getattr(self.s, "ask_user_confirm", None)
+            approved = False
+            if callable(ask_fn):
+                approved = bool(await ask_fn(prompt))
+            if self._is_stale(epoch):
+                self._emit_turn_trace("tier1_type", t1_ms=t1_ms, skip="stale_turn", focus_state=focus_state)
+                return
+            if not approved:
+                self._emit_turn_trace(
+                    "tier1_type", t1_ms=t1_ms, skip="confirm_required", focus_state=focus_state, verified="no"
+                )
+                if not self.duplex:
+                    await self._send_note(f"[Freefall note] {prompt}")
+                return
+        elif probe_el is not None and reason in ("probe_unique_input", "probe_composer"):
+            cx = int(probe_el["x"] + probe_el["w"] / 2)
+            cy = int(probe_el["y"] + probe_el["h"] / 2)
+            await self.s.live_act([f"click {cx} {cy}"])
+            wait_fn = getattr(self.s, "wait_for_focus_ready", None)
+            if callable(wait_fn):
+                await wait_fn(max_wait_s=0.35)
+
+        # Step 3: Multi-strategy injection + post-type verification (1 retry).
+        ring = getattr(self.s, "ring", None)
+        before_frame = ring.newest() if ring is not None else None
+        before_val = (
+            ax_focus.get("value") if isinstance(ax_focus, dict) and isinstance(ax_focus.get("value"), str) else None
+        )
+        # Use real NSPasteboard only inside a live Session (never touch host clipboard in unit-test mocks).
+        pb = getattr(self.s, "pasteboard", None)
+        if pb is None and sys.platform == "darwin" and getattr(self.s, "live", None) is self:
+            pb = MacPasteboard()
+        strategy = choose_strategy(t_intent.text, focus_state)
+        used = strategy
+        mod = "cmd" if getattr(self.s, "platform", "macos") == "macos" else "control"
+
+        async def _inject(mode_name: str) -> bool:
+            if self._is_stale(epoch):
+                return False
+            if mode_name == "paste" and pb is not None:
+                saved = await _to_thread(pb.snapshot)
+                wrote = await _to_thread(pb.write_text, t_intent.text)
+                if not wrote:
+                    return False
+                try:
+                    out = await self.s.live_act([f"press {mod}+v"])
+                    ok_p = bool(out) and not act_failed(out[-1])
+                    if ok_p:
+                        await asyncio.sleep(0.10)
+                    return ok_p
+                finally:
+                    await _to_thread(pb.restore, saved)
+            if mode_name == "ax" and focus_state == CONFIRMED_EDITABLE:
+                return await _to_thread(write_ax_value_focused, t_intent.text)
+            out = await self.s.live_act([f"type {quote(t_intent.text)}"])
+            return bool(out) and not act_failed(out[-1])
+
+        ok_inj = await _inject(strategy)
+        after_frame = ring.newest() if ring is not None else None
+        cur_state = getattr(self.s, "state", None) if isinstance(getattr(self.s, "state", None), dict) else {}
+        cur_focus = cur_state.get("ax_focus") if isinstance(cur_state.get("ax_focus"), dict) else None
+        after_val = (
+            cur_focus.get("value") if isinstance(cur_focus, dict) and isinstance(cur_focus.get("value"), str) else None
+        )
+
+        has_signal = (before_val is not None and after_val is not None) or (
+            getattr(before_frame, "jpeg", None) is not None and getattr(after_frame, "jpeg", None) is not None
+        )
+        rect = None
+        if isinstance(probe_el, dict) and all(k in probe_el for k in ("x", "y", "w", "h")):
+            rect = (probe_el["x"], probe_el["y"], probe_el["w"], probe_el["h"])
+        landed, _vmethod = (
+            verify_type_landed(
+                ax_value_before=before_val,
+                ax_value_after=after_val,
+                before_jpeg=getattr(before_frame, "jpeg", None),
+                after_jpeg=getattr(after_frame, "jpeg", None),
+                rect=rect,
+                width=getattr(after_frame, "width", 0) if after_frame else 0,
+                height=getattr(after_frame, "height", 0) if after_frame else 0,
+            )
+            if has_signal
+            else (ok_inj, "ack")
+        )
+        verified_tag = "yes" if landed else "no"
+
+        if (not ok_inj or not landed) and not self._is_stale(epoch):
+            alt = alternate_strategy(strategy, focus_state)
+            if alt is not None:
+                if front and front != "this app":
+                    await self.s.live_act([f'open "{front}"'])
+                    await asyncio.sleep(0.15)
+                ok_inj = await _inject(alt)
+                used = alt
+                after_frame = ring.newest() if ring is not None else None
+                cur_state = getattr(self.s, "state", None) if isinstance(getattr(self.s, "state", None), dict) else {}
+                cur_focus = cur_state.get("ax_focus") if isinstance(cur_state.get("ax_focus"), dict) else None
+                after_val = (
+                    cur_focus.get("value")
+                    if isinstance(cur_focus, dict) and isinstance(cur_focus.get("value"), str)
+                    else None
+                )
+                landed, _vmethod = (
+                    verify_type_landed(
+                        ax_value_before=before_val,
+                        ax_value_after=after_val,
+                        before_jpeg=getattr(before_frame, "jpeg", None),
+                        after_jpeg=getattr(after_frame, "jpeg", None),
+                        rect=rect,
+                        width=getattr(after_frame, "width", 0) if after_frame else 0,
+                        height=getattr(after_frame, "height", 0) if after_frame else 0,
+                    )
+                    if has_signal
+                    else (ok_inj, "ack")
+                )
+                verified_tag = "retry" if landed else "no"
+
+        if landed and t_intent.press_enter and not self._is_stale(epoch):
+            await self.s.live_act(["press return"])
+
+        if landed:
+            self._record_executed((f"type {quote(t_intent.text)}",))
+            self._instant_checked_utterance = True
+
+        ms = round((self.s.clock.now() - t0) * 1000)
+        _log(f"route=instant kind=type ok={landed} elapsed_ms={ms} err={'none' if landed else 'unverified'}")
+        self._emit_turn_trace(
+            "tier1_type",
+            t1_ms=t1_ms + ms,
+            total_ms=t1_ms + ms,
+            skip="none" if landed else "unverified",
+            type_mode=used,
+            focus_state=focus_state,
+            verified=verified_tag,
+        )
+        if not self.duplex and not self._is_stale(epoch):
+            if landed:
+                await self._send_note("[Freefall note] Typed the requested text. Confirm briefly without repeating it.")
+            else:
+                await self._send_note(
+                    "[Freefall note] I couldn't confirm the text landed — click inside the box once and say type again."
+                )
+
     async def _try_smart_focus_recovery(self, resolved: str) -> tuple[bool, str | None, str | None]:
         """Single-shot bounded AX focus recovery for `type` / `press return` in ordinary apps.
 
-        Returns `(recovered, retried_status_or_none, hint_or_none)`. Never loops and
-        never clicks password/secure or ambiguous inputs.
+        Uses the 3-state focus classifier (supports unique editable inputs and main
+        composers in known chat/editor apps; never touches password/auth/payment).
         """
         ax_fn = getattr(self.s, "ax_query", None)
         if not callable(ax_fn):
@@ -1520,9 +1779,18 @@ class LiveAgent:
                 cands = await ax_fn()
         except Exception:
             return False, None, FOCUS_UNKNOWN_HINT
-        status_f, el, prompt = await _to_thread(pick_unique_editable_input, cands, frontmost_app=self._frontmost_app())
-        if status_f != "ok" or el is None:
-            return False, None, prompt or FOCUS_AMBIGUOUS_PROMPT
+        state = getattr(self.s, "state", None) if isinstance(getattr(self.s, "state", None), dict) else {}
+        f_state, _reason, el = classify_focus(
+            state.get("ax_focus") if isinstance(state.get("ax_focus"), dict) else None,
+            cands,
+            frontmost_app=self._frontmost_app(),
+            window_title=state.get("window_title") if isinstance(state.get("window_title"), str) else None,
+            url=state.get("url") if isinstance(state.get("url"), str) else None,
+        )
+        if f_state == CONFIRMED_SECURE:
+            return False, None, "That's a password or protected field — type that yourself."
+        if f_state != CONFIRMED_EDITABLE or el is None:
+            return False, None, FOCUS_AMBIGUOUS_PROMPT
         cx = int(el["x"] + el["w"] / 2)
         cy = int(el["y"] + el["h"] / 2)
         click_out = await self.s.live_act([f"click {cx} {cy}"])

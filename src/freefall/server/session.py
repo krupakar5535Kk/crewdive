@@ -1301,6 +1301,7 @@ class Session:
         from ..live.resolve import _is_sparse_chromium_ax, resolve_ax_candidates
         from ..mac_control import is_sensitive_ax, parse_ax_click
         from ..ocr_ground import find_text_via_ocr
+        from ..typing_engine import verify_click_effect
         from ..ui_aliases import note_last_ui_resolution, record_alias
 
         label = parse_ax_click(text)
@@ -1316,6 +1317,24 @@ class Session:
         if check_intent is not None and check_intent.kind == "open":
             return False, None, 0
         t0 = time.monotonic()
+        # Pre-click activation settle (<= 250 ms) when switching target app.
+        if self.target_app and isinstance(front, str) and front.lower() != self.target_app.lower():
+            for _ in range(5):
+                await asyncio.sleep(0.05)
+                cur_front = self.state.get("frontmost_app")
+                if isinstance(cur_front, str) and cur_front.lower() == self.target_app.lower():
+                    front = cur_front
+                    break
+        before_frame = self.ring.newest()
+        before_front = self.state.get("frontmost_app") if isinstance(self.state.get("frontmost_app"), str) else None
+        before_role = (
+            self.state.get("ax_focus", {}).get("role") if isinstance(self.state.get("ax_focus"), dict) else None
+        )
+        before_title = self.state.get("window_title") if isinstance(self.state.get("window_title"), str) else None
+        win_rect = None
+        wins = getattr(self, "ax_windows", None)
+        if isinstance(wins, list) and wins and isinstance(wins[0], (list, tuple)) and len(wins[0]) == 4:
+            win_rect = tuple(wins[0])
         self._last_ax_via = "ax"
         try:
             async with asyncio.timeout(1.0):
@@ -1335,12 +1354,8 @@ class Session:
         res = resolve_ax_candidates(label, cands, app=app)
         via = str(res.get("via") or "ax")
         if res.get("status") == "miss":
-            frame = self.ring.newest()
+            frame = before_frame or self.ring.newest()
             if frame is not None:
-                win_rect = None
-                wins = getattr(self, "ax_windows", None)
-                if isinstance(wins, list) and wins and isinstance(wins[0], (list, tuple)) and len(wins[0]) == 4:
-                    win_rect = tuple(wins[0])
                 ocr_res = await asyncio.to_thread(
                     find_text_via_ocr,
                     label,
@@ -1374,10 +1389,69 @@ class Session:
         line = f"click {cx} {cy}"
         b = self.brain(decider=decider, model=NoModel())
         await b.raw([line], stop_on_error=True)
-        ms = round((time.monotonic() - t0) * 1000)
         failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
         err = str(failed[0].extra.get("error") or failed[0].extra.get("verdict") or "denied")[:120] if failed else None
         ok = not failed and len(b.timings) >= 1
+        # Post-click effect verification (<= 250 ms) with single non-destructive OCR escalation.
+        if ok and via in ("ax", "alias") and getattr(before_frame, "jpeg", None) is not None:
+            wait_for = getattr(self.ring, "wait_for", None)
+            if callable(wait_for) and getattr(before_frame, "seq", None) is not None:
+                try:
+                    await wait_for(lambda f: getattr(f, "seq", 0) > before_frame.seq, timeout=0.25)
+                except Exception:
+                    pass
+            after_frame = self.ring.newest()
+            after_front = self.state.get("frontmost_app") if isinstance(self.state.get("frontmost_app"), str) else None
+            after_role = (
+                self.state.get("ax_focus", {}).get("role") if isinstance(self.state.get("ax_focus"), dict) else None
+            )
+            after_title = self.state.get("window_title") if isinstance(self.state.get("window_title"), str) else None
+            had_effect, _eff_via = verify_click_effect(
+                before_role=before_role,
+                after_role=after_role,
+                before_app=before_front,
+                after_app=after_front,
+                before_title=before_title,
+                after_title=after_title,
+                before_jpeg=getattr(before_frame, "jpeg", None),
+                after_jpeg=getattr(after_frame, "jpeg", None),
+                click_point=(cx, cy),
+                width=getattr(after_frame, "width", 0) if after_frame else 0,
+                height=getattr(after_frame, "height", 0) if after_frame else 0,
+            )
+            if (
+                not had_effect
+                and after_frame is not None
+                and not (self.live is not None and getattr(self.live, "heard_stop", False))
+            ):
+                ocr_retry = await asyncio.to_thread(
+                    find_text_via_ocr,
+                    label,
+                    getattr(after_frame, "jpeg", None),
+                    after_frame.width,
+                    after_frame.height,
+                    window_rect=win_rect,
+                    allow_accurate_retry=True,
+                )
+                if ocr_retry and ocr_retry.get("status") == "match" and ocr_retry.get("sensitive") is not True:
+                    rc = ocr_retry["candidate"]
+                    if not is_sensitive_ax(rc):
+                        rx = int(rc["x"] + rc["w"] / 2)
+                        ry = int(rc["y"] + rc["h"] / 2)
+                        b2 = self.brain(decider=decider, model=NoModel())
+                        await b2.raw([f"click {rx} {ry}"], stop_on_error=True)
+                        f2 = [m for m in b2.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
+                        ok = not f2 and len(b2.timings) >= 1
+                        err = (
+                            str(f2[0].extra.get("error") or f2[0].extra.get("verdict") or "denied")[:120]
+                            if f2
+                            else None
+                        )
+                        via = "ocr"
+                        self._last_ax_via = via
+                        resolved_label = str(ocr_retry.get("label") or resolved_label).strip()
+                        res = ocr_retry
+        ms = round((time.monotonic() - t0) * 1000)
         if ok and resolved_label:
             record_alias(
                 app,

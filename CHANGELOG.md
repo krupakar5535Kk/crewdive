@@ -3,6 +3,17 @@
 All notable changes to CrewDive are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased] — 2026-12-23 (Typing Engine, 3-State Focus Classifier & Click Verification)
+
+### Added
+- **Multi-strategy typing engine (`src/freefall/typing_engine.py`)**: Tier-1 direct typing and `click <target> and type <text>` parser, 3-state focus classifier (`secure` / `editable` / `unverified`) with auth/payment URL/title gating and safe known-composer probing, clipboard save/restore paste (`NSPasteboard`, zero plaintext logged), `CGEvent` / `AXValue` fallback strategies, in-memory ROI pixel-diff verification, post-click effect verification, and `1x`/`2x`/crop coordinate parity helper.
+- **Typing & click consistency eval corpus (`tests/test_typing_and_click_eval.py`)**: 34 deterministic CPU-only cross-OS cases plus clipboard restore, post-type retry, secure/unverified gating, rapid back-to-back `open → type → press enter`, and post-click OCR escalation tests.
+
+### Fixed
+- **Typing blocked on unknown focus (`live/agent.py`, `typing_engine.py`)**: stopped cascading `denials` across turns, routed direct typing through the 3-state focus classifier and verified fallback injector, and blocked password-only candidate windows as `CONFIRMED_SECURE`.
+- **Intermittent clicks & rapid-turn drops (`server/session.py`, `live/agent.py`)**: added pre-click app-switch settle (`<= 250 ms`), post-click effect check with single non-destructive `AX → OCR` escalation, and allowed follow-up `type`/`press`/`hotkey` lines past `tier1_app` claim locks.
+- **Expanded redacted `turn_trace`**: added `type_mode=`, `focus_state=`, and `verified=` fields (metadata only).
+
 ## [Unreleased] — 2026-12-22 (`cd4cec9..69324df`)
 
 Summary of verified commits built on top of MIT-licensed upstream [`walidboulanouar/freefall`](https://github.com/walidboulanouar/freefall) (`v0.3.0`, `67d3757`).

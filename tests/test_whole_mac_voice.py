@@ -215,7 +215,7 @@ def test_voice_confirm_and_live_agent_stderr_redaction(capsys):
             self.clock = Clock()
             self.mode = mode
             self.platform = "macos"
-            self.state = {"frontmost_app": "Notes"}
+            self.state = {"frontmost_app": "Notes", "ax_focus": {"role": "AXTextArea", "title": "Note"}}
             self.target_app = None
             self.last_scroll = None
             self.calls = []
@@ -338,7 +338,7 @@ def test_step3_live_turn_finalization_denial_latch_syntax_and_log_masking(capsys
             self.clock = Clock()
             self.mode = "drive"
             self.platform = "macos"
-            self.state = {"frontmost_app": "Notes"}
+            self.state = {"frontmost_app": "Notes", "ax_focus": {"role": "AXTextArea", "title": "Note"}}
             self.target_app = None
             self.last_scroll = None
             self.calls = []
@@ -437,7 +437,7 @@ def test_audio_out_match_none_finalizes_once_and_emits_audio_end(capsys):
             self.clock = Clock()
             self.mode = "drive"
             self.platform = "macos"
-            self.state = {"frontmost_app": "Notes"}
+            self.state = {"frontmost_app": "Notes", "ax_focus": {"role": "AXTextArea", "title": "Note"}}
             self.target_app = None
             self.last_scroll = None
             self.ring = SimpleNamespace(newest=lambda: SimpleNamespace(width=1280, height=800))
