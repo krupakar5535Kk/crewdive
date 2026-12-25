@@ -13,7 +13,7 @@ import tomllib
 
 from PIL import Image, ImageDraw
 
-from . import app_index, mac_general, ocr_ground, ui_aliases, user_shortcuts
+from . import app_index, episodes, mac_general, ocr_ground, ui_aliases, user_shortcuts
 
 
 def _shortcuts_health() -> dict[str, object]:
@@ -62,6 +62,7 @@ def run_diag() -> int:
         alias_mode = f"unreadable:{type(exc).__name__}"
     ocr = _ocr_health()
     breaker = mac_general.system_events_breaker_state()
+    ep = episodes.summarize_episodes()
 
     print(f"apps_indexed={len(exact_m)} duplicate_tiebreaks={len(ties)}")
     for note in ties[:8]:
@@ -76,6 +77,10 @@ def run_diag() -> int:
         f"system_events_breaker open={breaker['open']} "
         f"consecutive_failures={breaker['consecutive_failures']} "
         f"cooldown_remaining_s={breaker['cooldown_remaining_s']}"
+    )
+    print(
+        f"episodes_total={ep['episodes_total']} ok_rate={ep['ok_rate']} "
+        f"p50_ms={ep['p50_ms']} p95_ms={ep['p95_ms']} tier1_share={ep['tier1_share']}"
     )
     return 0
 

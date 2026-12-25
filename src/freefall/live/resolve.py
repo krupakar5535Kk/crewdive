@@ -392,6 +392,106 @@ def resolve_ax_candidates(
     }
 
 
+_SEARCH_ALIAS_PHRASES = frozenset(
+    {"search field", "search box", "search bar", "search input", "search", "find box", "find field"}
+)
+_ADDRESS_ALIAS_PHRASES = frozenset({"address bar", "url bar", "location bar", "address field", "omnibox"})
+_COMPOSER_ALIAS_PHRASES = frozenset(
+    {
+        "prompt box",
+        "chat box",
+        "message box",
+        "input box",
+        "text box",
+        "input field",
+        "text field",
+        "ask box",
+        "ask anything",
+        "composer",
+    }
+)
+
+
+def _has_rect(c: object) -> bool:
+    if not isinstance(c, dict):
+        return False
+    x, y, w, h = c.get("x"), c.get("y"), c.get("w"), c.get("h")
+    return (
+        all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (x, y, w, h))
+        and float(w) > 0
+        and float(h) > 0
+    )
+
+
+def match_semantic_input_role(
+    target: str,
+    candidates: list[dict[str, Any]] | None,
+) -> tuple[dict[str, Any], float] | None:
+    """Resolve generic input phrases ("search field", "address bar", "prompt box") via AX role/geometry."""
+    from ..typing_engine import _is_secure_element
+
+    if not target or not candidates:
+        return None
+    norm = " ".join(re.sub(r"[^a-z0-9\s]+", " ", target.lower()).split())
+    norm = re.sub(r"^(?:the|a|an)\s+", "", norm).strip()
+    if norm in _SEARCH_ALIAS_PHRASES:
+        kind = "search"
+    elif norm in _ADDRESS_ALIAS_PHRASES:
+        kind = "address"
+    elif norm in _COMPOSER_ALIAS_PHRASES:
+        kind = "composer"
+    else:
+        return None
+
+    editable = [
+        c
+        for c in candidates
+        if _has_rect(c)
+        and str(c.get("role") or "") in TEXT_ROLES
+        and c.get("editable") is not False
+        and c.get("enabled") is not False
+        and not _is_secure_element(c)
+    ]
+    if not editable:
+        return None
+
+    def _score(c: dict[str, Any]) -> tuple[float, float]:
+        role = str(c.get("role") or "")
+        txt = candidate_text(c).lower()
+        y = float(c.get("y", 0))
+        w = float(c.get("w", 0))
+        h = float(c.get("h", 0))
+        focused = bool(c.get("focused"))
+        area = w * h
+        if kind == "search":
+            if role == "AXSearchField":
+                return (0.94, -y)
+            if any(k in txt for k in ("search", "find", "query", "ask")):
+                return (0.86 if role in ("AXComboBox", "AXTextField") else 0.80, -y)
+            if role in ("AXComboBox", "AXTextField") and y < 220 and w >= 120:
+                return (0.72, -y)
+            return (0.0, 0.0)
+        if kind == "address":
+            if any(k in txt for k in ("address", "url", "location", "omnibox", "search or enter", "search google")):
+                return (0.92, -y)
+            if role in ("AXComboBox", "AXTextField") and y < 160 and w >= 180:
+                return (0.78, w - y)
+            return (0.0, 0.0)
+        # Composer / prompt / chat / input box: prefer semantic label, then focus, then largest area.
+        if any(k in txt for k in ("ask", "message", "prompt", "chat", "type", "write", "reply", "note")):
+            return (0.88 if role == "AXTextArea" else 0.82, area)
+        if focused:
+            return (0.80, area)
+        if w >= 120 and h >= 24:
+            return (0.74 if role == "AXTextArea" else 0.68, area)
+        return (0.0, 0.0)
+
+    best_c, best_pair = max(((c, _score(c)) for c in editable), key=lambda item: item[1])
+    if best_pair[0] <= 0.0:
+        return None
+    return best_c, best_pair[0]
+
+
 def _is_sparse_chromium_ax(candidates: list[dict[str, Any]] | None, app: str | None = None) -> bool:
     """True when a likely Chromium/Electron window returned sparse web AX controls."""
     if app and not any(h in app.lower() for h in _CHROMIUM_APP_HINTS):
@@ -474,20 +574,24 @@ class Resolver:
         *,
         elements: ElementStore | None = None,
         ring: FrameRing | None = None,
+        window_rect: Callable[[], tuple[int, int, int, int] | None] | None = None,
     ):
         self.ax_query = ax_query
         self.elements = elements
         self.ring = ring  # a changed frame wakes a pending AX retry
+        self.window_rect = window_rect
         self.grounder = grounder
         self.frame = frame
         self.chooser = chooser  # a Decider; None disables the choice tier
         self.max_choices = max_choices
         self.stats = {"ax": 0, "ax_choice": 0, "grounder": 0, "miss": 0}
+        self.last_ax_ms = 0
+        self.last_ocr_ms = 0
 
     def _found(self, c: dict, via: str, t0: float, score: float) -> Found:
         return Found(
-            int(c["x"] + c["w"] / 2),
-            int(c["y"] + c["h"] / 2),
+            int(c.get("x", 0) + c.get("w", 0) / 2),
+            int(c.get("y", 0) + c.get("h", 0) / 2),
             describe(c),
             via,
             (time.perf_counter() - t0) * 1000,
@@ -557,10 +661,14 @@ class Resolver:
 
     async def find(self, target: str, *, wait_s: float = 1.5) -> Found | None:
         """AX first (retrying briefly: the element may be about to appear),
+        semantic input role alias, then OCR (cropped + 1 accurate retry <= 1.2s),
         then the grounder."""
         t0 = time.perf_counter()
+        self.last_ax_ms = 0
+        self.last_ocr_ms = 0
         deadline = t0 + wait_s
         cands: list[dict] | None = None
+        ax_t0 = time.perf_counter()
         while self.ax_query is not None:
             # A table can arrive while the client is answering ax.query.
             previous = self.elements.latest if self.elements is not None else None
@@ -568,31 +676,54 @@ class Resolver:
             cands = await self.ax_query()
             if cands is None:  # client cannot answer AX queries
                 break
-            m = match_ax(target, cands)
+            usable_cands = [c for c in cands if _has_rect(c)]
+            m = match_ax(target, usable_cands)
             if m:
                 c, s = m
+                self.last_ax_ms = round((time.perf_counter() - ax_t0) * 1000)
                 self.stats["ax"] += 1
                 return self._found(c, "ax", t0, s)
+            sem = match_semantic_input_role(target, usable_cands)
+            if sem:
+                c, s = sem
+                self.last_ax_ms = round((time.perf_counter() - ax_t0) * 1000)
+                self.stats["ax"] += 1
+                return self._found(c, "ax+role", t0, s)
             remaining = deadline - time.perf_counter()
             if remaining <= 0:
                 break
             await self._wait_for_retry(target, previous, min(AX_POLL_S, remaining), seq)
+        if self.ax_query is not None:
+            self.last_ax_ms = round((time.perf_counter() - ax_t0) * 1000)
         if cands and self.chooser is not None:
-            c = await self._choose(target, cands)
-            if c is not None:
+            usable_choose = [c for c in cands if _has_rect(c)]
+            c = await self._choose(target, usable_choose)
+            if c is not None and _has_rect(c):
                 self.stats["ax_choice"] += 1
                 return self._found(c, "ax+choice", t0, 0.8)
         frame = self.frame()
         if frame is not None:
             from ..ocr_ground import find_text_via_ocr
 
+            wr_fn = getattr(self, "window_rect", None)
+            wr = wr_fn() if callable(wr_fn) else None
+            ocr_t0 = time.perf_counter()
             ocr_res = await asyncio.to_thread(
-                find_text_via_ocr, target, getattr(frame, "jpeg", None), frame.width, frame.height
+                find_text_via_ocr,
+                target,
+                getattr(frame, "jpeg", None),
+                frame.width,
+                frame.height,
+                timeout_s=1.2,
+                window_rect=wr,
+                allow_accurate_retry=True,
             )
+            self.last_ocr_ms = round((time.perf_counter() - ocr_t0) * 1000)
             if ocr_res and ocr_res.get("status") == "match":
-                cand = ocr_res["candidate"]
-                self.stats["grounder"] += 1
-                return self._found(cand, "ocr", t0, float(ocr_res.get("score") or 0.7))
+                cand = ocr_res.get("candidate")
+                if _has_rect(cand):
+                    self.stats["grounder"] += 1
+                    return self._found(cand, "ocr", t0, float(ocr_res.get("score") or 0.7))
         if self.grounder is not None and frame is not None:
             try:
                 async with asyncio.timeout(15):

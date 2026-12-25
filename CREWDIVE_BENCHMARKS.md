@@ -26,11 +26,17 @@ Deterministic CPU-only, cross-OS suite covering parsing, 3-state focus classific
 | ---: | ---: | ---: | ---: |
 | 34 | 34 | 0 | 38.78 |
 
+## Live-Mic Fixes & Episode Flywheel (`tests/test_live_mic_fixes_and_episodes.py`, 2026-12-23)
+
+Deterministic CPU-only, cross-OS suite (`9/9 passed`) covering cloud `live_act` typing routing (`paste`, `180 ms` restore settle, composer probe, secure/auth blocks), `pending_confirm` yes/no/expiry/protected state machine, bare `find` ref normalization, semantic AX input roles, malformed-candidate `KeyError: 'x'` guards, bounded `fast → accurate` OCR retry, scoped denial queuing, redacted `0o600` episode recording + `diag.py` stats, and debounced read-only speculative pre-warm.
+
 ## Regression Suite Totals
 
 | Suite | Result | Duration | Notes |
 | --- | --- | ---: | --- |
-| Python 21-file regression suite (`crewdive`) | `820 passed, 0 failed` | `35.42 s` | Covers 4-tier resolver, OCR, fuzzy AX, aliases, general Mac control, shortcuts, live agent, protocol, and safety gates |
+| Targeted `crewdive` regression suite (incl. `test_live_mic_fixes_and_episodes.py`, `test_mac_general_control.py`, `test_live*.py`, `test_whole_mac_voice.py`, `test_typing_and_click_eval.py`, `test_voice_eval_corpus.py`, `test_planner_chat_return.py`, `test_background_open_note.py`) | `908 passed, 4 skipped, 0 failed` | `80.54 s` + `8.08 s` | `test_mac_general_control.py` updated for proactive focus probe & pre-injection password block (`103 passed` on re-run) |
+| Targeted `freefall-v030` 13-file suite | `274 passed, 0 failed` | `15.28 s` | Includes `test_live_mic_fixes_and_episodes.py` (`9`), `test_typing_and_click_eval.py` (`34/34`, `8.27 ms`), `test_voice_eval_corpus.py` (`44/44`, `0.36 ms` avg), `test_live.py`, `test_whole_mac_voice.py` |
+| `python -m freefall.diag` (Intel `x86_64`) | `exit 0` | — | `apps_indexed=92`, `vision_ocr available=True warm_ms=16.8`, `episodes_total=0` |
 | Swift client tests (incl. `VoicePlayerRingTests`) | `15/15 passed` | — | Verified during `cd4cec9` rebuild (`app/scripts/test.sh`); no Swift changes since |
 
-> **Verification status:** Real-microphone end-to-end `live_tx_in` / `turn_trace` verification (e.g., speaking `"Open anti-gravity"` and `"Open the anti-gravity student plan chat"` with Gemini active) is still pending confirmation in `~/Library/Logs/Freefall/brain.log`.
+> **Verification status:** Real-microphone re-test is pending after relaunching `Freefall.app` to confirm `turn_trace` flips off `winner=cloud` where Tier 1/confirm/semantic AX applies and logs real `type_mode`, `focus_state`, `verified`, `ax_ms`, `ocr_ms`, `gate_ms`, and `inject_ms` values.

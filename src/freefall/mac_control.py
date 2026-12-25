@@ -331,8 +331,26 @@ def select_unique_ax(
 
 
 # ------------------------------------------------------ voice confirmation
-_CONFIRM_YES = frozenset({"yes", "yeah", "yep", "allow", "go ahead", "confirm", "do it", "approve", "sure"})
-_CONFIRM_NO = frozenset({"no", "nope", "cancel", "stop", "deny", "don't", "dont", "abort", "decline"})
+_CONFIRM_YES = frozenset(
+    {
+        "yes",
+        "yeah",
+        "yep",
+        "allow",
+        "go ahead",
+        "confirm",
+        "do it",
+        "approve",
+        "sure",
+        "ok",
+        "okay",
+        "close it",
+        "type it",
+    }
+)
+_CONFIRM_NO = frozenset(
+    {"no", "nope", "cancel", "stop", "deny", "don't", "dont", "abort", "decline", "never mind", "nevermind"}
+)
 
 
 def parse_voice_confirm(text: str) -> bool | None:

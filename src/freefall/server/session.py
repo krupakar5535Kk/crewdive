@@ -1141,6 +1141,25 @@ class Session:
         log(f"voice_confirm approved={bool(approved)}")
         return True
 
+    def grant_voice_confirm(self, cmd_raw: str, ttl_s: float = 5.0) -> None:
+        """Allow one exact non-sensitive command already approved by voice."""
+        if not isinstance(cmd_raw, str) or not cmd_raw.strip():
+            return
+        self._voice_confirm_cmd = (cmd_raw.strip(), self.clock.now() + max(0.5, float(ttl_s)))
+
+    def clear_voice_confirm(self) -> None:
+        self._voice_confirm_cmd = None
+
+    def consume_voice_confirm(self, cmd_raw: str) -> bool:
+        slot = getattr(self, "_voice_confirm_cmd", None)
+        if not slot:
+            return False
+        expected, exp = slot
+        self._voice_confirm_cmd = None
+        if self.clock.now() > exp:
+            return False
+        return isinstance(cmd_raw, str) and cmd_raw.strip() == expected
+
     async def ask_user_confirm(self, summary: str, countdown_s: float = 15.0) -> bool:
         """Emit a real `confirm.request` and wait for click or voice yes/no."""
         if self.ws is None:
@@ -1383,6 +1402,10 @@ class Session:
         cand = res["candidate"]
         if res.get("sensitive") is True or is_sensitive_ax(cand):
             return False, None, ms_lookup
+        if not all(
+            isinstance(cand.get(k), (int, float)) and not isinstance(cand.get(k), bool) for k in ("x", "y", "w", "h")
+        ):
+            return False, None, ms_lookup
         cx = int(cand["x"] + cand["w"] / 2)
         cy = int(cand["y"] + cand["h"] / 2)
         resolved_label = str(res.get("label") or cand.get("label") or cand.get("title") or "").strip()
@@ -1435,7 +1458,10 @@ class Session:
                 )
                 if ocr_retry and ocr_retry.get("status") == "match" and ocr_retry.get("sensitive") is not True:
                     rc = ocr_retry["candidate"]
-                    if not is_sensitive_ax(rc):
+                    if not is_sensitive_ax(rc) and all(
+                        isinstance(rc.get(k), (int, float)) and not isinstance(rc.get(k), bool)
+                        for k in ("x", "y", "w", "h")
+                    ):
                         rx = int(rc["x"] + rc["w"] / 2)
                         ry = int(rc["y"] + rc["h"] / 2)
                         b2 = self.brain(decider=decider, model=NoModel())
@@ -1964,7 +1990,22 @@ class Session:
                 ax = self.ax_query if "ax.query" in self.capabilities else None
                 decider = get_decider(cfg.decider, cfg)
                 elements = self.elements if self.target_app and not self.local else None
-                resolver = Resolver(ax, grounder, self.ring.newest, chooser=decider, elements=elements, ring=self.ring)
+
+                def _win_rect():
+                    wins = getattr(self, "ax_windows", None)
+                    if isinstance(wins, list) and wins and isinstance(wins[0], (list, tuple)) and len(wins[0]) == 4:
+                        return tuple(wins[0])
+                    return None
+
+                resolver = Resolver(
+                    ax,
+                    grounder,
+                    self.ring.newest,
+                    chooser=decider,
+                    elements=elements,
+                    ring=self.ring,
+                    window_rect=_win_rect,
+                )
                 agent = LiveAgent(self, backend, resolver, decider, speak=speak)
                 await agent.start()
                 break

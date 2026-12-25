@@ -26,8 +26,8 @@ from typing import Any
 
 from PIL import Image, ImageChops
 
-from .. import draw, instant
-from ..app_index import resolve_app
+from .. import draw, episodes, instant
+from ..app_index import discover_canonical_apps, resolve_app
 from ..audio.utterance import is_stop
 from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line, quote
 from ..decide.base import Question
@@ -50,6 +50,7 @@ from ..types import Frame, ToolSpec
 from ..typing_engine import (
     CONFIRMED_EDITABLE,
     CONFIRMED_SECURE,
+    DEFAULT_PASTE_SETTLE_S,
     MacPasteboard,
     TypingIntent,
     UNVERIFIED_WEB_OR_UNKNOWN,
@@ -80,15 +81,15 @@ Tools:
     open "Notes"       open "https://..."
     click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
     type "hello"       press return        press {"ctrl" if sys.platform == "win32" else "cmd"}+c       press {"ctrl" if sys.platform == "win32" else "cmd"}+v       wait 300
-  FORBIDDEN in act(lines): NEVER write `click @400,200` / `click @(400, 200)` / `@x,y`, NEVER write shell flags like `open -a Foo` (always write `open "Foo"`), NEVER write shell commands, NEVER invent verbs. Write brackets literally: `press cmd+[` (NOT `cmd+bracketleft`).
+  FORBIDDEN in act(lines): NEVER write `click @400,200` / `click @(400, 200)` / `@x,y`, NEVER write `click x=415 y=82`, NEVER write raw `click X Y` without a find ref, NEVER write shell flags like `open -a Foo` (always write `open "Foo"`), NEVER write shell commands, NEVER invent verbs. Write brackets literally: `press cmd+[` (NOT `cmd+bracketleft`).
   App vs UI rule: When the user says "open <AppName>" without "chat"/"tab"/"link"/"sidebar", ALWAYS call `open "<AppName>"` for the macOS app — NEVER click a chat/history item on the current webpage that shares the name.
   Prefer open for apps and sites (one fast step): e.g. open "Notes", open "Claude" (or open "https://claude.ai/" if absent), open "Google Chrome" then open "https://www.youtube.com/results?search_query=best+music". Never use Spotlight/clicking Dock when open works.
   If a tool returns dedup=true ("already executed"), do NOT retry, re-type, or open duplicate tabs — just confirm briefly.
   If a click returns ambiguous=true with `choices`, ask the user that short question naming those options immediately — do NOT guess or retry blindly.
   If `type` or `press return` is denied with "focused element is unknown", STOP retrying it in a loop! Either click the visible input box once (`click @"input field"`) or ask the user once to focus it or say yes to continue.
-  @"target" is a short description of a visible element ("search field", "Search button", "Ask anything"); Freefall locates it via Accessibility first. A ref from find (@t1) also works. Never write raw `@x,y` coordinates.
+  @"target" is a short description of a visible element ("search field", "Search button", "Ask anything"); Freefall locates it via Accessibility first. A ref from find (`click @t1` — always include `@` or reuse the exact ref returned by find) also works. Never write raw `@x,y` or `x=.. y=..` coordinates.
   To fill a field: click @"the field", then type "text", then press return if it should submit.
-- find(target): check whether an element exists and where; returns a ref like t1.
+- find(target): check whether an element exists and where; returns a ref like t1 (pass it as `click @t1`).
 - check(question): yes/no question about the current screen, answered by a fast verifier. Use it to confirm an outcome instead of guessing.
 - say(text): show a short message on screen (for things the user must read).
 - draw(lines): draw on the user's screen to show where, never acting, one line per item:
@@ -101,6 +102,8 @@ If a tool fails, fix it once or tell the user in a few words. If the user correc
 
 INSTANT_DEDUP_S = 6.0
 HYBRID_VAD_SILENCE_S = 0.90
+PENDING_CONFIRM_TTL_S = 15.0
+PREWARM_COOLDOWN_S = 0.50
 RESOLVE_WAIT_IDLE_S = 0.50
 RESOLVE_WAIT_AFTER_ACT_S = 1.50
 RESOLVE_SETTLE_WINDOW_S = 2.0
@@ -112,7 +115,115 @@ _BAD_AT_COORD_RX = re.compile(
     r"^\s*(?:click|double|double_click|right_click|move|hover|scroll)\s+@\(?\s*(-?\d+)\s*,\s*(-?\d+)\s*\)?",
     re.I,
 )
+_BAD_KV_COORD_RX = re.compile(
+    r"^\s*(?:click|double|double_click|right_click|move|hover|scroll)\s+x\s*=\s*(-?\d+)\s*,?\s*y\s*=\s*(-?\d+)",
+    re.I,
+)
+_BARE_REF_RX = re.compile(
+    r"^\s*(click|double|double_click|right_click|move|hover|focus|press|scroll|point)\s+(t\d+)\b(.*)$",
+    re.I,
+)
 _OPEN_FLAG_A_RX = re.compile(r"^\s*open\s+-a\s+", re.I)
+_PREWARM_APP_RX = re.compile(r"\b(?:open|switch|launch|go\s+to|focus)\b", re.I)
+_PREWARM_CLICK_RX = re.compile(r"\b(?:click|tap|press|find|search|select|hit|button|box|field|bar)\b", re.I)
+_DEPENDENT_AFTER_TYPE_DENY_PREFIXES = (
+    "press return",
+    "press enter",
+    "press cmd+return",
+    "press ctrl+return",
+    "type ",
+    "send",
+)
+_PROTECTED_CONFIRM_WORDS = (
+    "password",
+    "secure",
+    "keychain",
+    "credential",
+    "payment",
+    "otp",
+    "card",
+    "secret",
+    "token",
+    "bank",
+    "auth",
+)
+
+
+@dataclass(frozen=True)
+class PendingConfirm:
+    action_cmd: str
+    target_app: str | None
+    expires_at: float
+    reason: str
+    epoch: int
+    kind: str = "confirm"
+    text: str | None = None
+
+
+def _is_dependent_after_type_denial(batch: tuple[str, ...]) -> bool:
+    for line in batch:
+        low = line.strip().lower()
+        if any(low.startswith(p) for p in _DEPENDENT_AFTER_TYPE_DENY_PREFIXES):
+            return True
+    return False
+
+
+def _classify_confirmable_denial(resolved: str, status: str) -> tuple[str, str] | None:
+    """Classify a denied command eligible for follow-up voice yes/no (never secure/auth)."""
+    low_s = (status or "").lower()
+    if any(tok in low_s for tok in _PROTECTED_CONFIRM_WORDS):
+        return None
+    low_r = (resolved or "").strip().lower()
+    if "quits or closes" in low_s or low_r in ("press cmd+w", "press cmd+q", "press control+w", "press alt+f4"):
+        return ("close", "quits or closes")
+    if "focused element is unknown" in low_s and low_r.startswith("type "):
+        return ("type", "unverified_web_box")
+    if "delete" in low_s:
+        return ("delete", "delete")
+    if "send" in low_s:
+        return ("send", "send")
+    if "not confirmed" in low_s and not low_r.startswith("type "):
+        return ("confirm", "not confirmed")
+    return None
+
+
+def _error_code_from_err(err: str, skip: str = "none") -> str:
+    if skip in (
+        "secure_blocked",
+        "auth_gated",
+        "confirm_required",
+        "stale_turn",
+        "unverified",
+        "ambiguous",
+        "correction_evicted",
+        "dry_run",
+        "unavailable",
+        "no_match",
+        "click_target_not_found",
+        "click_failed",
+        "cancelled",
+    ):
+        return skip
+    low = (err or "").lower()
+    if not low or low == "none":
+        return "none"
+    if "keyerror" in low:
+        return "key_error"
+    if "skipped:" in low:
+        return "skipped_after_deny"
+    if "focused element is unknown" in low:
+        return "focus_unknown"
+    if "quits or closes" in low or "not confirmed" in low:
+        return "denied_confirm"
+    if "could not find" in low:
+        return "not_found"
+    if "not a command" in low or "invalid format" in low:
+        return "bad_command"
+    if "password" in low or "secure" in low or "protected" in low:
+        return "secure_blocked"
+    if "login" in low or "payment" in low:
+        return "auth_gated"
+    return "error"
 
 
 def _is_multi_step_claim_bypass(ev: LiveEvent, claimed_winner: str = "") -> bool:
@@ -459,6 +570,11 @@ class LiveAgent:
         self._claimed_turn_epoch: int | None = None
         self._claimed_winner = ""
         self._turn_t0: float | None = None
+        self._pending_confirm: PendingConfirm | None = None
+        self._last_denied_kind = ""
+        self._last_turn_meta: dict[str, Any] = {}
+        self._last_prewarm_t = -1e9
+        self._speculative_frontmost: str | None = None
         cfg = getattr(session, "cfg", None)
         # Opt-in client audioStreamEnd backstop; default False on gemini-live-1
         # where server silenceDurationMs is already 300 ms.
@@ -565,6 +681,16 @@ class LiveAgent:
         type_mode: str = "none",
         focus_state: str = "none",
         verified: str = "none",
+        ax_ms: int = 0,
+        ocr_ms: int = 0,
+        gate_ms: int = 0,
+        inject_ms: int = 0,
+        route: str = "",
+        intent_class: str = "none",
+        ok: bool | None = None,
+        error_code: str = "none",
+        is_negative_feedback: bool = False,
+        chars: int = 0,
     ) -> None:
         tid = getattr(self, "_turn_trace_id", 0) + 1
         self._turn_trace_id = tid
@@ -578,8 +704,56 @@ class LiveAgent:
         _log(
             f"turn_trace turn={tid} winner={winner} t1_ms={int(t1_ms)} "
             f"t2_ms={int(t2_ms)} t3_ms={int(t3_ms)} total_ms={int(total_ms)} "
-            f"skip={skip} type_mode={type_mode} focus_state={focus_state} verified={verified}"
+            f"skip={skip} type_mode={type_mode} focus_state={focus_state} verified={verified} "
+            f"ax_ms={int(ax_ms)} ocr_ms={int(ocr_ms)} gate_ms={int(gate_ms)} inject_ms={int(inject_ms)}"
         )
+        if getattr(self.s, "live", None) is self and not getattr(self.s, "local", False):
+            ep_ok = (skip in ("none", "dedup", "claimed_by_tier1", "dry_run")) if ok is None else bool(ok)
+            ep_err = error_code if error_code != "none" else _error_code_from_err("", skip=skip)
+            ep_chars = chars if chars > 0 else len((getattr(self, "user_text", "") or "").strip())
+            episodes.record_episode(
+                turn_id=tid,
+                winner=winner,
+                route=route or winner,
+                app=self._frontmost_app(),
+                intent_class=intent_class,
+                t1_ms=t1_ms,
+                t2_ms=t2_ms,
+                t3_ms=t3_ms,
+                total_ms=total_ms,
+                ax_ms=ax_ms,
+                ocr_ms=ocr_ms,
+                gate_ms=gate_ms,
+                inject_ms=inject_ms,
+                focus_state=focus_state,
+                type_mode=type_mode,
+                verified=verified,
+                ok=ep_ok,
+                error_code=ep_err,
+                is_negative_feedback=is_negative_feedback,
+                chars=ep_chars,
+            )
+
+    def _maybe_speculative_prewarm(self, partial_text: str) -> None:
+        """Debounced, read-only pre-warm on `final=False` partial transcripts (never acts)."""
+        text = (partial_text or "").strip()
+        if len(text) < 4:
+            return
+        now = time.monotonic()
+        if now - getattr(self, "_last_prewarm_t", -1e9) < PREWARM_COOLDOWN_S:
+            return
+        self._last_prewarm_t = now
+        self._speculative_frontmost = self._frontmost_app()
+        if _PREWARM_APP_RX.search(text):
+            try:
+                discover_canonical_apps()
+            except Exception:
+                pass
+        if _PREWARM_CLICK_RX.search(text):
+            try:
+                warmup_ocr_async()
+            except Exception:
+                pass
 
     async def start(self) -> None:
         self._last_frontmost_app = self._frontmost_app()
@@ -809,6 +983,7 @@ class LiveAgent:
             if ev.final:
                 await self._finalize_user_text_async("finished")
             else:
+                self._maybe_speculative_prewarm(self.user_text)
                 _log(f"live_tx_in final=False chars={len(self.user_text)} match=pending")
         elif ev.kind == "transcript_out":
             if self.heard_stop:
@@ -912,27 +1087,158 @@ class LiveAgent:
         await s.stop()
 
     # -------------------------------------------------------- hybrid instant
+    def _active_pending_confirm(self) -> PendingConfirm | None:
+        pc = getattr(self, "_pending_confirm", None)
+        if pc is None:
+            return None
+        clock = getattr(self.s, "clock", None)
+        now = clock.now() if clock is not None else time.monotonic()
+        if now > pc.expires_at:
+            self._pending_confirm = None
+            return None
+        return pc
+
+    def _save_pending_confirm(
+        self,
+        action_cmd: str,
+        target_app: str | None,
+        reason: str,
+        epoch: int | None,
+        *,
+        kind: str = "confirm",
+        text: str | None = None,
+    ) -> None:
+        low_reason = (reason or "").lower()
+        if any(tok in low_reason for tok in _PROTECTED_CONFIRM_WORDS):
+            return
+        clock = getattr(self.s, "clock", None)
+        now = clock.now() if clock is not None else time.monotonic()
+        self._pending_confirm = PendingConfirm(
+            action_cmd=action_cmd,
+            target_app=target_app,
+            expires_at=now + PENDING_CONFIRM_TTL_S,
+            reason=reason,
+            epoch=getattr(self, "_turn_epoch", 0) if epoch is None else epoch,
+            kind=kind,
+            text=text,
+        )
+
+    def _clear_pending_confirm(self) -> None:
+        self._pending_confirm = None
+
     def _has_pending_confirm(self) -> bool:
         fn = getattr(self.s, "has_pending_confirm", None)
-        return bool(fn and fn())
+        return bool((fn and fn()) or self._active_pending_confirm() is not None)
 
-    def _maybe_answer_confirm(self, text: str) -> bool:
-        if not self._has_pending_confirm():
-            return False
+    def _maybe_answer_confirm(self, text: str, *, epoch: int | None = None, t1_ms: int = 0) -> bool:
         ans = parse_voice_confirm(text)
-        if ans is None:
+        # Active SafetyGate confirm.request dialog takes priority.
+        s_has = getattr(self.s, "has_pending_confirm", None)
+        if s_has and s_has():
+            if ans is None:
+                return False
+            fn = getattr(self.s, "answer_pending_confirm", None)
+            if fn and fn(ans):
+                self.trace.append({"t": round(self.s.clock.now(), 3), "voice_confirm": ans})
+                _log(f"route=confirm kind=voice_confirm ok=True elapsed_ms=0 approved={ans}")
+                if not self.duplex:
+                    note = "approved" if ans else "cancelled"
+                    t = asyncio.create_task(self._send_note(f"[Freefall note] Pending confirmation {note} by voice."))
+                    self.tasks.add(t)
+                    t.add_done_callback(self.tasks.discard)
+                return True
             return False
-        fn = getattr(self.s, "answer_pending_confirm", None)
-        if fn and fn(ans):
-            self.trace.append({"t": round(self.s.clock.now(), 3), "voice_confirm": ans})
-            _log(f"route=confirm kind=voice_confirm ok=True elapsed_ms=0 approved={ans}")
+        pc = self._active_pending_confirm()
+        if pc is None:
+            return False
+        if ans is None:
+            # Unrelated utterance clears stale pending confirmation silently.
+            self._clear_pending_confirm()
+            return False
+        self._clear_pending_confirm()
+        cur_ep = getattr(self, "_turn_epoch", 0) if epoch is None else epoch
+        self._claim_turn(cur_ep, "tier1_confirm")
+        task = asyncio.create_task(self._run_pending_confirm(pc, approved=ans, epoch=cur_ep, t1_ms=t1_ms))
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+        return True
+
+    async def _run_pending_confirm(self, pc: PendingConfirm, *, approved: bool, epoch: int, t1_ms: int = 0) -> None:
+        t0 = self.s.clock.now()
+        if self._is_stale(epoch):
+            self._emit_turn_trace("tier1_confirm", t1_ms=t1_ms, skip="stale_turn", intent_class="confirm")
+            return
+        if not approved:
+            _log(f"route=confirm kind={pc.kind} ok=True elapsed_ms=0 approved=False")
+            self._emit_turn_trace(
+                "tier1_confirm",
+                t1_ms=t1_ms,
+                total_ms=t1_ms,
+                skip="cancelled",
+                intent_class="confirm",
+                ok=True,
+            )
             if not self.duplex:
-                note = "approved" if ans else "cancelled"
-                t = asyncio.create_task(self._send_note(f"[Freefall note] Pending confirmation {note} by voice."))
-                self.tasks.add(t)
-                t.add_done_callback(self.tasks.discard)
-            return True
-        return False
+                await self._send_note("[Freefall note] Cancelled. Confirm briefly.")
+            return
+        if pc.kind == "type" and pc.text is not None:
+            res = await self._execute_typing_text(
+                pc.text,
+                epoch=epoch,
+                voice_confirmed=True,
+                from_tool_act=False,
+            )
+            ms = round((self.s.clock.now() - t0) * 1000)
+            ok = bool(res.get("ok", False))
+            _log(f"route=confirm kind=type ok={ok} elapsed_ms={ms} approved=True")
+            self._emit_turn_trace(
+                "tier1_confirm",
+                t1_ms=t1_ms + ms,
+                total_ms=t1_ms + ms,
+                skip=str(res.get("skip") or ("none" if ok else "error")),
+                type_mode=str(res.get("type_mode") or "none"),
+                focus_state=str(res.get("focus_state") or "none"),
+                verified=str(res.get("verified") or "none"),
+                ax_ms=int(res.get("ax_ms") or 0),
+                gate_ms=int(res.get("gate_ms") or 0),
+                inject_ms=int(res.get("inject_ms") or 0),
+                intent_class="confirm",
+                ok=ok,
+            )
+            if ok and not self.duplex and not self._is_stale(epoch):
+                await self._send_note("[Freefall note] Typed the requested text. Confirm briefly without repeating it.")
+            return
+        grant = getattr(self.s, "grant_voice_confirm", None)
+        clear_vc = getattr(self.s, "clear_voice_confirm", None)
+        gate_t0 = time.perf_counter()
+        if callable(grant):
+            grant(pc.action_cmd, ttl_s=5.0)
+        try:
+            out = await self.s.live_act([pc.action_cmd])
+        finally:
+            if callable(clear_vc):
+                clear_vc()
+        gate_ms = round((time.perf_counter() - gate_t0) * 1000)
+        status = out[-1] if out else "no result"
+        ok = bool(out) and not act_failed(status)
+        if ok:
+            self._record_executed((pc.action_cmd,))
+            self._instant_checked_utterance = True
+        ms = round((self.s.clock.now() - t0) * 1000)
+        err = _sanitize_error(status) if not ok else "none"
+        _log(f"route=confirm kind={pc.kind} ok={ok} elapsed_ms={ms} approved=True err={err}")
+        self._emit_turn_trace(
+            "tier1_confirm",
+            t1_ms=t1_ms + ms,
+            total_ms=t1_ms + ms,
+            skip="none" if ok else "error",
+            gate_ms=gate_ms,
+            intent_class="confirm",
+            ok=ok,
+            error_code=_error_code_from_err(err),
+        )
+        if ok and not self.duplex and not self._is_stale(epoch):
+            await self._send_note("[Freefall note] Done. Confirm briefly.")
 
     async def _send_note(self, text: str) -> None:
         try:
@@ -1069,8 +1375,7 @@ class LiveAgent:
         if match_kind != "correction":
             clear_turn_blocklist()
         _log(f"live_tx_in final=True chars={len(cleaned)} match={match_kind} via={via}")
-        if self._maybe_answer_confirm(cleaned):
-            self._emit_turn_trace("confirm", t1_ms=t1_ms)
+        if self._maybe_answer_confirm(cleaned, epoch=epoch, t1_ms=t1_ms):
             return
         if self._handle_negative_correction(cleaned, epoch=epoch, t1_ms=t1_ms):
             return
@@ -1091,8 +1396,7 @@ class LiveAgent:
         if match_kind != "correction":
             clear_turn_blocklist()
         _log(f"live_tx_in final=True chars={len(cleaned)} match={match_kind} via={via}")
-        if self._maybe_answer_confirm(cleaned):
-            self._emit_turn_trace("confirm", t1_ms=t1_ms)
+        if self._maybe_answer_confirm(cleaned, epoch=epoch, t1_ms=t1_ms):
             return
         if self.duplex and is_stop(cleaned):
             await self._spoken_stop()
@@ -1408,6 +1712,13 @@ class LiveAgent:
     async def _tool(self, ev: LiveEvent) -> None:
         t0 = self.s.clock.now()
         self.last_tool_t = t0
+        task_key = id(asyncio.current_task())
+        meta_map = getattr(self, "_turn_meta_by_task", None)
+        if not isinstance(meta_map, dict):
+            meta_map = {}
+            self._turn_meta_by_task = meta_map
+        meta_map[task_key] = {}
+        self._last_turn_meta = meta_map[task_key]
         handler = {
             "act": self.tool_act,
             "find": self.tool_find,
@@ -1458,8 +1769,40 @@ class LiveAgent:
         )
         err = _sanitize_error(str(result.get("error", ""))) if not ok else "none"
         elapsed_ms = round((done - t0) * 1000)
+        task_key = id(asyncio.current_task())
+        meta_map = getattr(self, "_turn_meta_by_task", None)
+        meta = dict(meta_map.pop(task_key, {}) if isinstance(meta_map, dict) else {})
+        if not meta and isinstance(getattr(self, "_last_turn_meta", None), dict):
+            meta = dict(self._last_turn_meta)
+            self._last_turn_meta = {}
+        res_obj = getattr(self, "resolver", None)
+        ax_ms = int(meta.get("ax_ms") or getattr(res_obj, "last_ax_ms", 0) or 0)
+        ocr_ms = int(meta.get("ocr_ms") or getattr(res_obj, "last_ocr_ms", 0) or 0)
+        gate_ms = int(meta.get("gate_ms") or 0)
+        inject_ms = int(meta.get("inject_ms") or 0)
+        type_mode = str(meta.get("type_mode") or "none")
+        focus_state = str(meta.get("focus_state") or "none")
+        verified = str(meta.get("verified") or "none")
+        skip_val = str(meta.get("skip") or ("dedup" if result.get("dedup") else ("none" if ok else "error")))
+        intent_cls = str(meta.get("intent_class") or ev.name)
         _log(f"route={route} kind={ev.name} ok={ok} elapsed_ms={elapsed_ms} err={err}")
-        self._emit_turn_trace("cloud", t3_ms=elapsed_ms, total_ms=elapsed_ms, skip="none" if ok else "error")
+        self._emit_turn_trace(
+            "cloud",
+            t3_ms=elapsed_ms,
+            total_ms=elapsed_ms,
+            skip=skip_val,
+            type_mode=type_mode,
+            focus_state=focus_state,
+            verified=verified,
+            ax_ms=ax_ms,
+            ocr_ms=ocr_ms,
+            gate_ms=gate_ms,
+            inject_ms=inject_ms,
+            route=route,
+            intent_class=intent_cls,
+            ok=ok,
+            error_code=_error_code_from_err(err, skip=skip_val),
+        )
         await self._reply(ev, result)
 
     async def _reply(self, ev: LiveEvent, result: dict) -> None:
@@ -1497,12 +1840,21 @@ class LiveAgent:
         return RESOLVE_WAIT_IDLE_S
 
     async def _resolve_line(self, line: str) -> tuple[str | None, str | None]:
-        """Replace @"target" / @tN with coordinates. Returns (line, error)."""
+        """Replace @"target" / @tN / bare tN (when in self.refs) with coordinates. Returns (line, error)."""
         if m_bad := _BAD_AT_COORD_RX.match(line):
             x, y = m_bad.group(1), m_bad.group(2)
             return None, f'Invalid format {line!r}. Use: click {x} {y} or click @"element label"'
+        if _BAD_KV_COORD_RX.match(line):
+            return (
+                None,
+                f'Invalid format {line!r}. Use click @"element label" or a ref from find (@t1), not x= y= coordinates.',
+            )
         if _OPEN_FLAG_A_RX.match(line):
             return None, 'Do not pass shell flag -a to open. Write: open "App Name"'
+        if m_ref := _BARE_REF_RX.match(line):
+            ref_key = m_ref.group(2)
+            if ref_key in self.refs:
+                line = f"{m_ref.group(1)} @{ref_key}{m_ref.group(3)}"
         m_verb = _VERB.match(line)
         verb = VERB_ALIASES.get(m_verb.group(1).lower(), m_verb.group(1).lower()) if m_verb else ""
         resolved = line
@@ -1535,11 +1887,14 @@ class LiveAgent:
         if p is None:
             return None, f"not a command: {line!r}"
         if p.verb in POINTER and not (getattr(self, "_in_instant_act", False) and p.verb == "scroll"):
-            pts = (
-                [(p.args["x1"], p.args["y1"]), (p.args["x2"], p.args["y2"])]
-                if p.verb == "drag"
-                else [(p.args["x"], p.args["y"])]
-            )
+            if p.verb == "drag":
+                if not all(k in p.args for k in ("x1", "y1", "x2", "y2")):
+                    return None, f"bad line {line!r}: missing coordinates"
+                pts = [(p.args["x1"], p.args["y1"]), (p.args["x2"], p.args["y2"])]
+            else:
+                if "x" not in p.args or "y" not in p.args:
+                    return None, f"bad line {line!r}: missing coordinates"
+                pts = [(p.args["x"], p.args["y"])]
             for x, y in pts:
                 near = any(
                     abs(f.x - x) <= RAW_TOLERANCE_PX and abs(f.y - y) <= RAW_TOLERANCE_PX for f in self.refs.values()
@@ -1548,45 +1903,22 @@ class LiveAgent:
                     return None, f'{line!r}: use @"description" or a find ref, not raw coordinates'
         return resolved, None
 
-    async def _run_typing_pipeline(self, t_intent: TypingIntent, *, epoch: int | None = None, t1_ms: int = 0) -> None:
-        """Ordered typing pipeline: click -> focus wait -> 3-state classify -> inject -> verify -> optional Enter."""
-        t0 = self.s.clock.now()
-        if self._is_stale(epoch):
-            self._emit_turn_trace("tier1_type", t1_ms=t1_ms, skip="stale_turn")
-            return
+    async def _execute_typing_text(
+        self,
+        text: str,
+        *,
+        epoch: int | None = None,
+        press_enter: bool = False,
+        voice_confirmed: bool = False,
+        from_tool_act: bool = False,
+    ) -> dict[str, Any]:
+        """Shared `typing_engine` execution path for both Tier-1 and Gemini `live_act` `type`."""
         state = getattr(self.s, "state", None) if isinstance(getattr(self.s, "state", None), dict) else {}
         front = self._frontmost_app() or "this app"
         win_title = state.get("window_title") if isinstance(state.get("window_title"), str) else None
         url = state.get("url") if isinstance(state.get("url"), str) else None
 
-        # Step 1: Optional target click + focus settle.
-        if t_intent.click_target:
-            try_click = getattr(self.s, "try_ax_click", None)
-            clicked = False
-            if callable(try_click):
-                handled, c_err, _ms = await try_click(f"click {t_intent.click_target}")
-                if self._is_stale(epoch):
-                    self._emit_turn_trace("tier1_type", t1_ms=t1_ms, skip="stale_turn")
-                    return
-                clicked = bool(handled and c_err is None)
-            if not clicked and getattr(self, "resolver", None) is not None:
-                f = await self.resolver.find(t_intent.click_target, wait_s=0.6)
-                if self._is_stale(epoch):
-                    self._emit_turn_trace("tier1_type", t1_ms=t1_ms, skip="stale_turn")
-                    return
-                if f is None:
-                    self._emit_turn_trace("miss", t1_ms=t1_ms, skip="click_target_not_found")
-                    return
-                c_out = await self.s.live_act([f"click {f.x} {f.y}"])
-                if not c_out or act_failed(c_out[-1]):
-                    self._emit_turn_trace("miss", t1_ms=t1_ms, skip="click_failed")
-                    return
-            wait_fn = getattr(self.s, "wait_for_focus_ready", None)
-            if callable(wait_fn):
-                await wait_fn(max_wait_s=0.35)
-            state = getattr(self.s, "state", None) if isinstance(getattr(self.s, "state", None), dict) else state
-
-        # Step 2: 3-state focus classifier with fast safe probe (<= 300 ms).
+        ax_t0 = time.perf_counter()
         ax_focus = state.get("ax_focus") if isinstance(state.get("ax_focus"), dict) else None
         cands = None
         if not isinstance(ax_focus, dict):
@@ -1597,6 +1929,8 @@ class LiveAgent:
                         cands = await ax_fn()
                 except Exception:
                     cands = None
+        ax_ms = round((time.perf_counter() - ax_t0) * 1000)
+
         focus_state, reason, probe_el = classify_focus(
             ax_focus,
             cands,
@@ -1605,38 +1939,132 @@ class LiveAgent:
             url=url,
         )
         if focus_state == CONFIRMED_SECURE:
-            self._emit_turn_trace(
-                "tier1_type", t1_ms=t1_ms, skip="secure_blocked", focus_state=focus_state, verified="no"
-            )
-            if not self.duplex:
-                await self._send_note("[Freefall note] That's a password or protected field — type that yourself.")
-            return
-        if focus_state == UNVERIFIED_WEB_OR_UNKNOWN:
-            if reason == "auth_or_payment":
-                self._emit_turn_trace(
-                    "tier1_type", t1_ms=t1_ms, skip="auth_gated", focus_state=focus_state, verified="no"
-                )
-                if not self.duplex:
-                    await self._send_note(
-                        "[Freefall note] This looks like a login or payment screen — type that yourself."
-                    )
-                return
+            return {
+                "ok": False,
+                "status": "denied: That's a password or protected field — type that yourself.",
+                "error": "That's a password or protected field — type that yourself.",
+                "type_mode": "none",
+                "focus_state": focus_state,
+                "verified": "no",
+                "skip": "secure_blocked",
+                "ax_ms": ax_ms,
+                "gate_ms": 0,
+                "inject_ms": 0,
+                "intent_class": "type",
+            }
+        if focus_state == UNVERIFIED_WEB_OR_UNKNOWN and reason == "auth_or_payment":
+            return {
+                "ok": False,
+                "status": "denied: This looks like a login or payment screen — type that yourself.",
+                "error": "This looks like a login or payment screen — type that yourself.",
+                "type_mode": "none",
+                "focus_state": focus_state,
+                "verified": "no",
+                "skip": "auth_gated",
+                "ax_ms": ax_ms,
+                "gate_ms": 0,
+                "inject_ms": 0,
+                "intent_class": "type",
+            }
+        if focus_state == UNVERIFIED_WEB_OR_UNKNOWN and not voice_confirmed:
             prompt = f"I can't verify the web box — say yes to type in {front}."
-            ask_fn = getattr(self.s, "ask_user_confirm", None)
-            approved = False
-            if callable(ask_fn):
-                approved = bool(await ask_fn(prompt))
-            if self._is_stale(epoch):
-                self._emit_turn_trace("tier1_type", t1_ms=t1_ms, skip="stale_turn", focus_state=focus_state)
-                return
-            if not approved:
-                self._emit_turn_trace(
-                    "tier1_type", t1_ms=t1_ms, skip="confirm_required", focus_state=focus_state, verified="no"
-                )
-                if not self.duplex:
-                    await self._send_note(f"[Freefall note] {prompt}")
-                return
-        elif probe_el is not None and reason in ("probe_unique_input", "probe_composer"):
+            if not from_tool_act:
+                ask_fn = getattr(self.s, "ask_user_confirm", None)
+                approved = False
+                if callable(ask_fn):
+                    approved = bool(await ask_fn(prompt))
+                if self._is_stale(epoch):
+                    return {
+                        "ok": False,
+                        "status": "stale_turn",
+                        "error": "stale_turn",
+                        "type_mode": "none",
+                        "focus_state": focus_state,
+                        "verified": "no",
+                        "skip": "stale_turn",
+                        "ax_ms": ax_ms,
+                        "gate_ms": 0,
+                        "inject_ms": 0,
+                        "intent_class": "type",
+                    }
+                if not approved:
+                    self._save_pending_confirm(
+                        f"type {quote(text)}",
+                        front,
+                        "unverified_web_box",
+                        epoch,
+                        kind="type",
+                        text=text,
+                    )
+                    return {
+                        "ok": False,
+                        "status": prompt,
+                        "error": prompt,
+                        "confirm_prompt": prompt,
+                        "type_mode": "none",
+                        "focus_state": focus_state,
+                        "verified": "no",
+                        "skip": "confirm_required",
+                        "ax_ms": ax_ms,
+                        "gate_ms": 0,
+                        "inject_ms": 0,
+                        "intent_class": "type",
+                    }
+            else:
+                # Cloud `live_act`: delegate non-auth unverified typing through WireGate
+                # (preserving confirm.request safety contracts); save pending_confirm if denied.
+                type_cmd = f"type {quote(text)}"
+                gate_t0 = time.perf_counter()
+                out = await self.s.live_act([type_cmd])
+                gate_ms = round((time.perf_counter() - gate_t0) * 1000)
+                status = out[-1] if out else "no result"
+                ok_w = bool(out) and not act_failed(status)
+                if not ok_w:
+                    if act_denied(status) and _classify_confirmable_denial(type_cmd, status) is not None:
+                        self._save_pending_confirm(
+                            type_cmd,
+                            front,
+                            "unverified_web_box",
+                            epoch,
+                            kind="type",
+                            text=text,
+                        )
+                    return {
+                        "ok": False,
+                        "status": status,
+                        "error": status,
+                        "confirm_prompt": prompt if act_denied(status) else None,
+                        "type_mode": "none",
+                        "focus_state": focus_state,
+                        "verified": "no",
+                        "skip": "confirm_required" if act_denied(status) else "error",
+                        "ax_ms": ax_ms,
+                        "gate_ms": gate_ms,
+                        "inject_ms": 0,
+                        "intent_class": "type",
+                    }
+                return {
+                    "ok": True,
+                    "status": status,
+                    "error": "",
+                    "type_mode": "cgevent",
+                    "focus_state": focus_state,
+                    "verified": "yes",
+                    "skip": "none",
+                    "ax_ms": ax_ms,
+                    "gate_ms": gate_ms,
+                    "inject_ms": gate_ms,
+                    "intent_class": "type",
+                }
+        elif (
+            probe_el is not None
+            and front != "this app"
+            and reason in ("probe_unique_input", "probe_composer")
+            and all(
+                isinstance(probe_el.get(k), (int, float)) and not isinstance(probe_el.get(k), bool)
+                for k in ("x", "y", "w", "h")
+            )
+        ):
             cx = int(probe_el["x"] + probe_el["w"] / 2)
             cy = int(probe_el["y"] + probe_el["h"] / 2)
             await self.s.live_act([f"click {cx} {cy}"])
@@ -1644,51 +2072,76 @@ class LiveAgent:
             if callable(wait_fn):
                 await wait_fn(max_wait_s=0.35)
 
-        # Step 3: Multi-strategy injection + post-type verification (1 retry).
         ring = getattr(self.s, "ring", None)
         before_frame = ring.newest() if ring is not None else None
         before_val = (
             ax_focus.get("value") if isinstance(ax_focus, dict) and isinstance(ax_focus.get("value"), str) else None
         )
-        # Use real NSPasteboard only inside a live Session (never touch host clipboard in unit-test mocks).
         pb = getattr(self.s, "pasteboard", None)
         if pb is None and sys.platform == "darwin" and getattr(self.s, "live", None) is self:
             pb = MacPasteboard()
-        strategy = choose_strategy(t_intent.text, focus_state)
+        strategy = choose_strategy(text, focus_state)
         used = strategy
         mod = "cmd" if getattr(self.s, "platform", "macos") == "macos" else "control"
+        gate_ms = 0
+        inject_t0 = time.perf_counter()
+        last_status = ""
+        last_denied = False
+
+        async def _act_line(cmd_line: str) -> tuple[bool, str]:
+            nonlocal gate_ms, last_status, last_denied
+            grant = getattr(self.s, "grant_voice_confirm", None)
+            clear_vc = getattr(self.s, "clear_voice_confirm", None)
+            g0 = time.perf_counter()
+            if voice_confirmed and callable(grant):
+                grant(cmd_line, ttl_s=5.0)
+            try:
+                out = await self.s.live_act([cmd_line])
+            finally:
+                if voice_confirmed and callable(clear_vc):
+                    clear_vc()
+            gate_ms += round((time.perf_counter() - g0) * 1000)
+            status_line = out[-1] if out else "no result"
+            last_status = status_line
+            last_denied = act_denied(status_line)
+            return bool(out) and not act_failed(status_line), status_line
 
         async def _inject(mode_name: str) -> bool:
             if self._is_stale(epoch):
                 return False
             if mode_name == "paste" and pb is not None:
                 saved = await _to_thread(pb.snapshot)
-                wrote = await _to_thread(pb.write_text, t_intent.text)
+                wrote = await _to_thread(pb.write_text, text)
                 if not wrote:
                     return False
                 try:
-                    out = await self.s.live_act([f"press {mod}+v"])
-                    ok_p = bool(out) and not act_failed(out[-1])
+                    ok_p, _ = await _act_line(f"press {mod}+v")
                     if ok_p:
-                        await asyncio.sleep(0.10)
+                        await asyncio.sleep(DEFAULT_PASTE_SETTLE_S)
                     return ok_p
                 finally:
                     await _to_thread(pb.restore, saved)
             if mode_name == "ax" and focus_state == CONFIRMED_EDITABLE:
-                return await _to_thread(write_ax_value_focused, t_intent.text)
-            out = await self.s.live_act([f"type {quote(t_intent.text)}"])
-            return bool(out) and not act_failed(out[-1])
+                return await _to_thread(write_ax_value_focused, text)
+            ok_t, _ = await _act_line(f"type {quote(text)}")
+            return ok_t
 
+        is_sim = (
+            getattr(self.s, "mode", None) == "dry-run"
+            or getattr(self.s, "local", False) is True
+            or "simulated" in last_status.lower()
+        )
         ok_inj = await _inject(strategy)
+        is_sim = is_sim or "simulated" in last_status.lower()
         after_frame = ring.newest() if ring is not None else None
         cur_state = getattr(self.s, "state", None) if isinstance(getattr(self.s, "state", None), dict) else {}
         cur_focus = cur_state.get("ax_focus") if isinstance(cur_state.get("ax_focus"), dict) else None
         after_val = (
             cur_focus.get("value") if isinstance(cur_focus, dict) and isinstance(cur_focus.get("value"), str) else None
         )
-
-        has_signal = (before_val is not None and after_val is not None) or (
-            getattr(before_frame, "jpeg", None) is not None and getattr(after_frame, "jpeg", None) is not None
+        has_signal = not is_sim and (
+            (before_val is not None and after_val is not None)
+            or (getattr(before_frame, "jpeg", None) is not None and getattr(after_frame, "jpeg", None) is not None)
         )
         rect = None
         if isinstance(probe_el, dict) and all(k in probe_el for k in ("x", "y", "w", "h")):
@@ -1704,11 +2157,11 @@ class LiveAgent:
                 height=getattr(after_frame, "height", 0) if after_frame else 0,
             )
             if has_signal
-            else (ok_inj, "ack")
+            else (ok_inj, "sim" if is_sim else "ack")
         )
-        verified_tag = "yes" if landed else "no"
+        verified_tag = ("sim" if is_sim else "yes") if landed else "no"
 
-        if (not ok_inj or not landed) and not self._is_stale(epoch):
+        if (not ok_inj or not landed) and not last_denied and not self._is_stale(epoch):
             alt = alternate_strategy(strategy, focus_state)
             if alt is not None:
                 if front and front != "this app":
@@ -1739,28 +2192,112 @@ class LiveAgent:
                 )
                 verified_tag = "retry" if landed else "no"
 
-        if landed and t_intent.press_enter and not self._is_stale(epoch):
+        if landed and press_enter and not self._is_stale(epoch):
             await self.s.live_act(["press return"])
 
+        inject_ms = round((time.perf_counter() - inject_t0) * 1000)
+        final_status = last_status or (f"type {quote(text)} (ok)" if landed else "unverified")
+        err_msg = (
+            ""
+            if landed
+            else (
+                final_status
+                if last_denied
+                else "I couldn't confirm the text landed — click inside the box once and say type again."
+            )
+        )
+        if last_denied and _classify_confirmable_denial(f"type {quote(text)}", final_status) is not None:
+            self._save_pending_confirm(
+                f"type {quote(text)}",
+                front,
+                "unverified_web_box",
+                epoch,
+                kind="type",
+                text=text,
+            )
+        out_dict: dict[str, Any] = {
+            "ok": landed,
+            "status": final_status,
+            "error": err_msg,
+            "type_mode": used,
+            "focus_state": focus_state,
+            "verified": verified_tag,
+            "skip": "none" if landed else ("confirm_required" if last_denied else "unverified"),
+            "ax_ms": ax_ms,
+            "gate_ms": gate_ms,
+            "inject_ms": inject_ms,
+            "intent_class": "type",
+        }
+        if last_denied and "focused element is unknown" in final_status.lower():
+            out_dict["confirm_prompt"] = f"I can't verify the web box — say yes to type in {front}."
+        return out_dict
+
+    async def _run_typing_pipeline(self, t_intent: TypingIntent, *, epoch: int | None = None, t1_ms: int = 0) -> None:
+        """Ordered typing pipeline: click -> focus wait -> 3-state classify -> inject -> verify -> optional Enter."""
+        t0 = self.s.clock.now()
+        if self._is_stale(epoch):
+            self._emit_turn_trace("tier1_type", t1_ms=t1_ms, skip="stale_turn", intent_class="type")
+            return
+        if t_intent.click_target:
+            try_click = getattr(self.s, "try_ax_click", None)
+            clicked = False
+            if callable(try_click):
+                handled, c_err, _ms = await try_click(f"click {t_intent.click_target}")
+                if self._is_stale(epoch):
+                    self._emit_turn_trace("tier1_type", t1_ms=t1_ms, skip="stale_turn", intent_class="type")
+                    return
+                clicked = bool(handled and c_err is None)
+            if not clicked and getattr(self, "resolver", None) is not None:
+                f = await self.resolver.find(t_intent.click_target, wait_s=0.6)
+                if self._is_stale(epoch):
+                    self._emit_turn_trace("tier1_type", t1_ms=t1_ms, skip="stale_turn", intent_class="type")
+                    return
+                if f is None:
+                    self._emit_turn_trace("miss", t1_ms=t1_ms, skip="click_target_not_found", intent_class="type")
+                    return
+                c_out = await self.s.live_act([f"click {f.x} {f.y}"])
+                if not c_out or act_failed(c_out[-1]):
+                    self._emit_turn_trace("miss", t1_ms=t1_ms, skip="click_failed", intent_class="type")
+                    return
+            wait_fn = getattr(self.s, "wait_for_focus_ready", None)
+            if callable(wait_fn):
+                await wait_fn(max_wait_s=0.35)
+
+        res = await self._execute_typing_text(
+            t_intent.text,
+            epoch=epoch,
+            press_enter=t_intent.press_enter,
+            voice_confirmed=False,
+            from_tool_act=False,
+        )
+        landed = bool(res.get("ok", False))
+        skip_val = str(res.get("skip") or ("none" if landed else "unverified"))
         if landed:
             self._record_executed((f"type {quote(t_intent.text)}",))
             self._instant_checked_utterance = True
-
         ms = round((self.s.clock.now() - t0) * 1000)
-        _log(f"route=instant kind=type ok={landed} elapsed_ms={ms} err={'none' if landed else 'unverified'}")
+        _log(f"route=instant kind=type ok={landed} elapsed_ms={ms} err={'none' if landed else skip_val}")
         self._emit_turn_trace(
             "tier1_type",
             t1_ms=t1_ms + ms,
             total_ms=t1_ms + ms,
-            skip="none" if landed else "unverified",
-            type_mode=used,
-            focus_state=focus_state,
-            verified=verified_tag,
+            skip=skip_val,
+            type_mode=str(res.get("type_mode") or "none"),
+            focus_state=str(res.get("focus_state") or "none"),
+            verified=str(res.get("verified") or "none"),
+            ax_ms=int(res.get("ax_ms") or 0),
+            gate_ms=int(res.get("gate_ms") or 0),
+            inject_ms=int(res.get("inject_ms") or 0),
+            route="instant",
+            intent_class="type",
+            ok=landed,
         )
         if not self.duplex and not self._is_stale(epoch):
             if landed:
                 await self._send_note("[Freefall note] Typed the requested text. Confirm briefly without repeating it.")
-            else:
+            elif skip_val in ("secure_blocked", "auth_gated", "confirm_required"):
+                await self._send_note(f"[Freefall note] {res.get('error')}")
+            elif skip_val != "stale_turn":
                 await self._send_note(
                     "[Freefall note] I couldn't confirm the text landed — click inside the box once and say type again."
                 )
@@ -1791,6 +2328,10 @@ class LiveAgent:
             return False, None, "That's a password or protected field — type that yourself."
         if f_state != CONFIRMED_EDITABLE or el is None:
             return False, None, FOCUS_AMBIGUOUS_PROMPT
+        if not all(
+            isinstance(el.get(k), (int, float)) and not isinstance(el.get(k), bool) for k in ("x", "y", "w", "h")
+        ):
+            return False, None, FOCUS_UNKNOWN_HINT
         cx = int(el["x"] + el["w"] / 2)
         cy = int(el["y"] + el["h"] / 2)
         click_out = await self.s.live_act([f"click {cx} {cy}"])
@@ -1847,7 +2388,8 @@ class LiveAgent:
             if self._is_stale(epoch):
                 return {"ok": False, "done": done, "error": "stale_turn"}
             if not from_instant and self.denials != denials:
-                return {"ok": False, "done": done, "error": QUEUED_AFTER_DENY}
+                if getattr(self, "_last_denied_kind", "") != "type" or _is_dependent_after_type_denial(batch):
+                    return {"ok": False, "done": done, "error": QUEUED_AFTER_DENY}
             if self._is_recent_dup(batch):
                 return {"ok": True, "dedup": True, "done": [], "note": "already executed"}
             # One turn for the whole batch: a typed request, an instant
@@ -1872,8 +2414,65 @@ class LiveAgent:
                         return {"ok": False, "done": done, "error": "stale_turn"}
                     if err:
                         return {"ok": False, "done": done, "error": err}
+                    frame = self.s.ring.newest()
+                    parsed = parse_line(
+                        resolved,
+                        width=frame.width if frame else None,
+                        height=frame.height if frame else None,
+                    )
                     pre_front = self._frontmost_app()
+                    if isinstance(parsed, Command) and parsed.verb == "type" and not from_instant:
+                        t_res = await self._execute_typing_text(
+                            str(parsed.args.get("text") or ""),
+                            epoch=epoch,
+                            press_enter=False,
+                            voice_confirmed=False,
+                            from_tool_act=True,
+                        )
+                        t_meta = {
+                            "type_mode": t_res.get("type_mode", "none"),
+                            "focus_state": t_res.get("focus_state", "none"),
+                            "verified": t_res.get("verified", "none"),
+                            "ax_ms": t_res.get("ax_ms", 0),
+                            "gate_ms": t_res.get("gate_ms", 0),
+                            "inject_ms": t_res.get("inject_ms", 0),
+                            "skip": t_res.get("skip", "none"),
+                            "intent_class": "type",
+                        }
+                        self._last_turn_meta = t_meta
+                        meta_map = getattr(self, "_turn_meta_by_task", None)
+                        if isinstance(meta_map, dict):
+                            meta_map[id(asyncio.current_task())] = t_meta
+                        status = str(t_res.get("status") or t_res.get("error") or "no result")
+                        done.append(status)
+                        self.last_act_t = self.s.clock.now()
+                        if not t_res.get("ok"):
+                            if act_denied(status) or t_res.get("skip") in (
+                                "confirm_required",
+                                "secure_blocked",
+                                "auth_gated",
+                            ):
+                                self.denials += 1
+                                self._last_denied_kind = "type"
+                            reply = {"ok": False, "done": done, "error": t_res.get("error") or status}
+                            if t_res.get("confirm_prompt"):
+                                reply["confirm_prompt"] = t_res["confirm_prompt"]
+                            if t_res.get("skip") in ("secure_blocked", "auth_gated"):
+                                reply["hint"] = str(t_res.get("error") or status)
+                            elif t_res.get("confirm_prompt") or "focused element is unknown" in status.lower():
+                                reply["hint"] = FOCUS_UNKNOWN_HINT
+                            return reply
+                        continue
+                    gate_t0 = time.perf_counter()
                     out = await self.s.live_act([resolved])
+                    gate_ms = round((time.perf_counter() - gate_t0) * 1000)
+                    meta_map = getattr(self, "_turn_meta_by_task", None)
+                    task_key = id(asyncio.current_task())
+                    meta = dict(meta_map.get(task_key, {}) if isinstance(meta_map, dict) else {})
+                    meta["gate_ms"] = int(meta.get("gate_ms") or 0) + gate_ms
+                    if isinstance(meta_map, dict):
+                        meta_map[task_key] = meta
+                    self._last_turn_meta = meta
                     status = out[-1] if out else "no result"
                     if act_failed(status) and "focused element is unknown" in status.lower():
                         low_r = resolved.strip().lower()
@@ -1886,12 +2485,29 @@ class LiveAgent:
                                 self.last_act_t = self.s.clock.now()
                                 if act_denied(status):
                                     self.denials += 1
+                                    self._last_denied_kind = "type" if low_r.startswith("type ") else "other"
                                 return {"ok": False, "done": done, "error": retried or status, "hint": hint}
                     done.append(status)
                     self.last_act_t = self.s.clock.now()
                     if act_failed(status):
                         if act_denied(status):
                             self.denials += 1
+                            self._last_denied_kind = "type" if resolved.strip().lower().startswith("type ") else "other"
+                            cd = _classify_confirmable_denial(resolved, status)
+                            if cd is not None:
+                                c_kind, c_reason = cd
+                                self._save_pending_confirm(
+                                    resolved,
+                                    pre_front,
+                                    c_reason,
+                                    epoch,
+                                    kind=c_kind,
+                                    text=(
+                                        str(parsed.args.get("text") or "")
+                                        if c_kind == "type" and isinstance(parsed, Command)
+                                        else None
+                                    ),
+                                )
                         reply = {"ok": False, "done": done, "error": status}
                         if "focused element is unknown" in status.lower():
                             reply["hint"] = FOCUS_UNKNOWN_HINT

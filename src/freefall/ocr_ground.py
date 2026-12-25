@@ -235,7 +235,8 @@ def find_text_via_ocr(
     elapsed = time.monotonic() - t0
     if res.get("status") == "miss" and allow_accurate_retry and level == "fast" and (timeout_s - elapsed) >= 0.15:
         mode_used = "crop+accurate" if cropped else "accurate"
-        res = _run_pass("accurate", max(0.35, timeout_s - elapsed))
+        retry_budget = max(0.35, min(1.2, timeout_s - elapsed))
+        res = _run_pass("accurate", retry_budget)
 
     ms = round((time.monotonic() - t0) * 1000)
     if res.get("status") == "match":

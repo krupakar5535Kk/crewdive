@@ -26,6 +26,7 @@ CONFIRMED_SECURE = "secure"
 CONFIRMED_EDITABLE = "editable"
 UNVERIFIED_WEB_OR_UNKNOWN = "unverified"
 UNKNOWN = "unknown"
+DEFAULT_PASTE_SETTLE_S = 0.18
 
 SECURE_ROLES = frozenset({"AXSecureTextField"})
 EDITABLE_ROLES = frozenset({"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "AXWebArea"})
@@ -406,7 +407,7 @@ def paste_with_restore(
     paste_hotkey_fn,
     *,
     pasteboard: Pasteboard | None = None,
-    settle_s: float = 0.10,
+    settle_s: float = DEFAULT_PASTE_SETTLE_S,
 ) -> bool:
     """Snapshot clipboard, paste via hotkey callback, wait for app read, restore prior bytes."""
     pb: Pasteboard = pasteboard if pasteboard is not None else MacPasteboard()

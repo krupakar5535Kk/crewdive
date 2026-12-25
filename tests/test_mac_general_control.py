@@ -167,6 +167,7 @@ def test_smart_focus_recovery_and_post_action_verification():
                 return [f"{line} (denied: the focused element is unknown (not confirmed))"]
             if line.startswith("click "):
                 self.state["ax_focus"] = {"role": "AXTextArea"}
+                self.typed_once_denied = False
                 return [f"{line} (ok)"]
             if line.startswith("open "):
                 self.state["frontmost_app"] = "Terminal"
@@ -178,12 +179,12 @@ def test_smart_focus_recovery_and_post_action_verification():
         backend = SimpleNamespace(full_duplex=False, send_text=AsyncMock(), send_tool_result=AsyncMock())
         agent = LiveAgent(s, backend, None, None)
 
-        # 1. Unique editable field -> single-shot focus recovery clicks once, verifies ax_focus, retries once.
+        # 1. Unique editable field -> proactively clicks once via typing_engine, verifies ax_focus, then types once.
         res = await agent.tool_act(['type "hello"'])
         assert res["ok"] is True
-        assert s.calls == ['type "hello"', "click 300 250", 'type "hello"']
+        assert s.calls == ["click 300 250", 'type "hello"']
 
-        # 2. Password field -> refuses immediately, zero click, zero retry loop.
+        # 2. Password field -> blocked proactively before any live_act call, zero retry loop.
         s.calls.clear()
         s.state.pop("ax_focus", None)
         s.typed_once_denied = True
@@ -191,7 +192,7 @@ def test_smart_focus_recovery_and_post_action_verification():
         pw_res = await agent.tool_act(['type "secret123"'])
         assert pw_res["ok"] is False
         assert "password" in (pw_res.get("hint") or "").lower()
-        assert s.calls == ['type "secret123"']
+        assert s.calls == []
 
         # 3. Post-action verification reports frontmost delta after open.
         open_res = await agent.tool_act(['open "Terminal"'])

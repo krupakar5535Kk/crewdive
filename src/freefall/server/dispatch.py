@@ -202,6 +202,26 @@ class WireGate(SafetyGate):
 
     async def ask(self, cmd, verdict):
         s = self.s
+        consume_vc = getattr(s, "consume_voice_confirm", None)
+        reason_low = (verdict.reason or "").lower()
+        protected = any(
+            tok in reason_low
+            for tok in (
+                "password",
+                "secure",
+                "keychain",
+                "credential",
+                "payment",
+                "otp",
+                "card",
+                "secret",
+                "token",
+                "bank",
+                "auth",
+            )
+        )
+        if callable(consume_vc) and not protected and consume_vc(cmd.raw):
+            return True
         key = uuid.uuid4().hex
         await s.label("Waiting for you")
         # A floor on the target names what the line lands on: `press space

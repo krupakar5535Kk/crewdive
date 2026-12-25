@@ -3,6 +3,21 @@
 All notable changes to CrewDive are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased] — 2026-12-23 (Live-Mic Fixes, Pending Confirm State Machine & Episode Flywheel)
+
+### Added
+- **Redacted local episode flywheel (`src/freefall/episodes.py`, `src/freefall/diag.py`)**: appends one metadata-only JSONL record per live turn to `~/.freefall/episodes/YYYY-MM-DD.jsonl` (`0o700` dir, `0o600` file, zero raw spoken/typed/clipboard/OCR text or filesystem paths; skips writes under pytest/`FREEFALL_DIAG`), and prints aggregate `episodes_total`, `ok_rate`, `p50_ms`, `p95_ms`, and `tier1_share` in `python -m freefall.diag`.
+- **Semantic input role resolver (`src/freefall/live/resolve.py`)**: resolves generic input phrases (`"search field"`, `"address bar"`, `"prompt box"`, `"chat box"`, `"input box"`, etc.) via non-secure AX role/geometry heuristics before OCR or cloud grounding.
+- **First-class `pending_confirm` voice state machine (`src/freefall/live/agent.py`, `src/freefall/server/session.py`, `src/freefall/server/dispatch.py`, `src/freefall/mac_control.py`)**: tracks confirmable denied commands (`quits or closes`, delete, send, unverifiable non-auth web typing) with a `15 s` TTL and single-use exact-command voice approval in `WireGate.ask` (`yes`/`yeah`/`yep`/`sure`/`ok`/`okay`/`do it`/`confirm`/`close it`/`type it` and `no`/`nope`/`cancel`/`stop`/`never mind`; never saves or auto-confirms password/secure/keychain/payment/auth verdicts).
+- **Speculative partial-transcript pre-warming (`src/freefall/live/agent.py`)**: debounced (`>= 0.50 s`), strictly read-only `final=False` pre-warm (`discover_canonical_apps`, `warmup_ocr_async`, `frontmost_app` snapshot — zero actions).
+- **Live-mic & flywheel regression tests (`tests/test_live_mic_fixes_and_episodes.py`)**: 9 cross-OS tests covering cloud `live_act` typing routing, composer probe, secure/auth blocks, `pending_confirm` yes/no/expiry/protected paths, bare ref normalization, `x= y=` hints, semantic AX role matching, malformed-candidate `KeyError: 'x'` guard, OCR `fast → accurate` retry, scoped denial queuing, `episodes.py` permissions/redaction, `diag.py` output, and speculative pre-warm.
+
+### Fixed
+- **Cloud `live_act` `type` bypassed `typing_engine.py` (`src/freefall/live/agent.py`, `src/freefall/typing_engine.py`)**: unified Gemini `act` `type "..."` onto `_execute_typing_text`, bumped default paste settle from `100 ms` to `180 ms`, preserved `SafetyGate` and simulated-session behavior, and propagated real `type_mode=`, `focus_state=`, `verified=`, `ax_ms=`, `ocr_ms=`, `gate_ms=`, and `inject_ms=` per task in `turn_trace`.
+- **Bare `live_find` refs & `x= y=` syntax errors (`src/freefall/live/agent.py`)**: normalized bare `tN` refs present in `self.refs` (`click t6` → `click @t6`), added corrective hint for `click x=.. y=..`, and tightened `LIVE_PROMPT`.
+- **OCR retry wiring & `KeyError: 'x'` crashes (`src/freefall/live/resolve.py`, `src/freefall/ocr_ground.py`, `src/freefall/server/session.py`, `src/freefall/live/agent.py`)**: passed `window_rect`, `allow_accurate_retry=True`, and `timeout_s=1.2` from `Resolver.find` to `find_text_via_ocr` (capping retry budget inside `1.2 s`) and guarded AX/OCR candidate and command coordinate lookups against missing `x`/`y`/`w`/`h`.
+- **Overbroad intra-turn denial queuing (`src/freefall/live/agent.py`)**: after a denied `type`, skips dependent lines (`press return`/`enter`/`cmd+return`/`ctrl+return`, `type`, `send`) while allowing unrelated `open` and `find` calls (retaining full queuing for non-type denials and `draw`).
+
 ## [Unreleased] — 2026-12-23 (Typing Engine, 3-State Focus Classifier & Click Verification)
 
 ### Added
